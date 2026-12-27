@@ -103,11 +103,11 @@ export type HostAdapter = {
     api: ExtensionAPI,
     hooks: {
       /** The active session changed in place (OMP switch/branch). */
-      sessionChanged(context: SessionContext): void;
+      sessionChanged(context: SessionContext): Promise<void>;
       /** A session replacement is about to begin. */
       beforeSessionChange(context: SessionContext): void;
       /** Pi: the agent will not continue automatically. */
-      settled(context: SessionContext): void;
+      settled(context: SessionContext): Promise<void> | undefined;
     },
   ): void;
   /** Whether a shutdown event ends the session identity (publish `stopped`). */

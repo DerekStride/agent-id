@@ -116,6 +116,18 @@ After completed turns, the extension can derive up to three successful summaries
 
 Keep the CLI host-neutral: `AGENT_ID_SESSION_ID` is the integration point. Do not add `PI_*`, `OMP_*`, or other host-specific identity fallbacks to the Rust CLI; adapters translate host identity into that variable.
 
+### Registry and CLI specifications
+
+Run `cargo test --all --locked` for both backends and standalone tests. CI partitions that suite with these commands:
+
+```bash
+cargo test --all --locked 'specs::filesystem::'
+cargo test --all --locked 'specs::sqlite::'
+cargo test --all --locked -- --skip specs::
+```
+
+Write shared domain examples in `src/registry/specs/behavior.rs` and CLI examples in `tests/specs/behavior.rs`. Rust loads each file under both backend modules. Each test owns a temporary directory. The CLI fixtures explicitly select the backend for the compiled binary and inspect its persisted records. Keep storage details in the sibling fixture modules. The standalone run covers selectors, default behavior, isolation, filesystem layout and locks, SQLite validation, and backend-independent helpers. The OMP and Pi suites use a fake binary and run once in a separate job.
+
 ### Tests and manifests
 
 Maintain both host suites together. `extensions/agent-id.test.ts` runs under Bun and exercises OMP's event names, returned input replacements, `willContinue`, and the `@tiny`/`@smol` completion path (mocking `@oh-my-pi/pi-ai`). `extensions/agent-id.pi.test.ts` runs under the Node test runner and exercises Pi's `session_start` reasons, `session_before_fork`, `agent_settled`, shutdown reasons, in-place mutation, and `ctx.model` + `modelRegistry.complete`. Both suites use the same fake `agent-id` binary fixture; duplicated fixtures are intentional. When changing shared behavior, add matching assertions to both suites, and test lifecycle differences with each host's real event names.
@@ -124,6 +136,8 @@ Maintain both host suites together. `extensions/agent-id.test.ts` runs under Bun
 bun run test:omp
 bun run test:pi
 ```
+
+Lifecycle hooks enqueue asynchronous CLI operations in event order. Each has a 20-second deadline including queue time, lookup, registration fallback and annotation. SQLite handles busy retries. A failed update warns and retains the current slug. A real shutdown clears the UI and awaits the queued stopped update. If the deadline expires, the last persisted state can remain stale. Test both adapters with a held writer using `cargo build --locked` followed by `PATH="$PWD/target/debug:$PATH" node --test tests/host-contention.test.ts`.
 
 The suites require Bun 1.3.14+ and Node 24+. They use mocked host contexts; when changing adapter contracts, also smoke-test against the installed host loader (`pi --no-extensions -e "$PWD" -p ...` with an isolated `AGENT_ID_HOME` and `--session-dir`) and run the live checks described below.
 
@@ -146,7 +160,38 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-Session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
+The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment. HTTP fails before realm creation or registry access with `HTTP backend not implemented`.
+
+Empty or relative XDG base directories are ignored. Fallbacks use an absolute `HOME`. The private SQLite default is `registry.sqlite3` under the registry root.
+
+### Shared SQLite file protocol v1
+
+Follow the [agent-tools configuration and storage contract](https://chatgpt.com/space/page_f3293ebc374c8191ac2efd9f22193a8b). The CLI tests in `tests/cli.rs` cover adoption, peer isolation, concurrent initialization, symlinks, configuration and upgrades.
+
+- Canonicalize the parent directory, preserving the exact filename. Reject final symlinks with SQLite NOFOLLOW. WAL and shared memory use that resolved local database path.
+- Only a zero-byte, schema-free file with zero application ID and user version can acquire application ID `0x4147544C` (AGTL). Never adopt allocated untagged files, even with an empty schema. Global `user_version` stays zero.
+- Under BEGIN IMMEDIATE recheck ownership and create the shared metadata table if needed. Create `agent_id_assignments` and insert only the `agent-id` version 1 row atomically. Other tools own their tables and version rows.
+- Use a 15-second busy timeout and foreign keys. After ownership validation, enable and verify WAL outside the migration transaction. Verify ownership and component version again in the operation snapshot, after acquiring the writer lock for mutations. Refuse incompatible files without automatic migration.
+
+```sql
+CREATE TABLE IF NOT EXISTS agent_tools_schema_versions (
+    tool TEXT PRIMARY KEY NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1)
+);
+```
+
+### Agent ID operation contract
+
+`Operations` defines the boundary for local and future remote adapters. Keep transactions and record access private. A remote adapter must send one request per operation and preserve these semantics on the server.
+
+- Register atomically reserves a session ID and realm-qualified slug. Retry collisions with a new candidate. Re-registration preserves identity and creation time while refreshing the update timestamp.
+- Lookup prioritizes the session ID, then resolves canonical names and slugs. Missing or malformed records return errors. Annotation requires an existing session and atomically changes only the requested fields and namespaces.
+- Discover filters by realm and recency and orders by descending update time. The CLI projects runtime signals, filters stopped or unmatched records and applies the limit. Runtime signals never become durable records.
+- Prune selects records strictly older than the cutoff, oldest first. Dry runs leave claims intact. Apply removes assignments and owned claims. SQLite rolls back on failure. Filesystem prune reports per-record removal errors and may partially succeed.
+
+The filesystem uses a shared reader or exclusive writer lock on `.registry.lock` from first use. Reads of missing or read-only legacy registries that cannot create this file reject the result if a cooperating writer created the lock during the read.
+
+Filesystem session records live at `by-session/<session-id>.json`; session IDs must be filename-safe. Name claims live under `by-name/`. The assignment stores the permanent name and slug, realm, optional timestamped summary, working-directory metadata, and optional timestamped extension-owned JSON metadata. OMP and Pi lifecycle states are stored in their respective `extensions.omp.data.state` and `extensions.pi.data.state` namespaces.
 
 Realm resolution order is `--realm`, `AGENT_REALM` for tests or overrides, then `$XDG_CONFIG_HOME/agent-id/realm` with `$HOME/.config/agent-id/realm` as fallback. If no configuration exists, registration selects a realm and persists it for future sessions on the machine.
 
