@@ -13,17 +13,17 @@ intel_sha="$3"
 cat <<EOF
 class AgentIdCli < Formula
   desc "Portable identity registry for coding-agent sessions"
-  homepage "https://github.com/DerekStride/agent-id-cli"
+  homepage "https://github.com/DerekStride/agent-id"
   version "${version}"
   license "MIT"
 
   on_arm do
-    url "https://github.com/DerekStride/agent-id-cli/releases/download/v#{version}/agent-id-cli-v#{version}-aarch64-apple-darwin.tar.gz"
+    url "https://github.com/DerekStride/agent-id/releases/download/v#{version}/agent-id-cli-v#{version}-aarch64-apple-darwin.tar.gz"
     sha256 "${arm_sha}"
   end
 
   on_intel do
-    url "https://github.com/DerekStride/agent-id-cli/releases/download/v#{version}/agent-id-cli-v#{version}-x86_64-apple-darwin.tar.gz"
+    url "https://github.com/DerekStride/agent-id/releases/download/v#{version}/agent-id-cli-v#{version}-x86_64-apple-darwin.tar.gz"
     sha256 "${intel_sha}"
   end
 

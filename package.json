@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/DerekStride/agent-id-cli.git"
+    "url": "git+https://github.com/DerekStride/agent-id.git"
   },
   "type": "module",
   "engines": {

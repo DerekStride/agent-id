@@ -4,7 +4,7 @@ version = "0.7.0"
 edition = "2021"
 description = "Portable identity registry for coding-agent sessions"
 license = "MIT"
-repository = "https://github.com/DerekStride/agent-id-cli"
+repository = "https://github.com/DerekStride/agent-id"
 
 [[bin]]
 name = "agent-id"
