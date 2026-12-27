@@ -50,6 +50,26 @@ jobs:
         if: matrix.suite == 'standalone'
         run: cargo test --all --locked -- --skip "specs::"
 
+      - name: Set up Node for host contention
+        if: matrix.suite == 'standalone'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Exercise host hooks against a busy SQLite registry
+        if: matrix.suite == 'standalone'
+        run: |
+          cargo build --locked --bin agent-id
+          PATH="$PWD/target/debug:$PATH" node --test tests/host-contention.test.ts
+
+  macos-storage:
+    name: macOS registry paths and shared storage
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --test cli -- --skip "specs::"
+
   extension:
     name: OMP and Pi extensions
     runs-on: ubuntu-latest

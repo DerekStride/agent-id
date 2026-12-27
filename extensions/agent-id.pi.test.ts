@@ -61,7 +61,7 @@ json() { printf '{"session_id":"%s","name":"Test Agent of Realm","slug":"test-ag
 case "$1" in
   lookup) [ -f "$AGENT_ID_TEST_REGISTRY/$3" ] || exit 1; json "$3" ;;
   register) : > "$AGENT_ID_TEST_REGISTRY/$3"; json "$3" ;;
-  annotate) json "$3" ;;
+  annotate) [ "$3" != unavailable ] || exit 1; json "$3" ;;
   current) printf '%s\\n' "\${AGENT_ID_SESSION_ID-unset}" ;;
   *) exit 2 ;;
 esac
@@ -206,6 +206,16 @@ describe("host detection", () => {
 });
 
 describe("Pi lifecycle", () => {
+  test("keeps the resolved slug on annotation failure", async () => {
+    const h = harness();
+    const statuses: Array<string | undefined> = [];
+    const context = piContext("unavailable", [], {
+      ui: { setStatus: (_key, text) => { statuses.push(text); } },
+    });
+    await h.emit("session_start", {}, context);
+    assert.deepEqual(statuses, ["test-agent-realm"]);
+  });
+
   test("publishes the session slug as a status, retains it on reload, and clears it on quit", async () => {
     const h = harness();
     const statuses: Array<[string, string | undefined]> = [];

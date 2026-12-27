@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import path from "node:path";
 
 import {
@@ -97,13 +98,16 @@ function parseAssignment(output: string): Assignment {
   };
 }
 
-function runAgentId(args: string[]): string {
-  return execFileSync("agent-id", args, {
-    env: { ...process.env },
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-    timeout: 5000,
-  });
+// One wall-clock budget per event, including queue time and the lookup /
+// register fallback. The CLI handles SQLite busy retries for up to 15s.
+const HOST_BUDGET_MS = 20_000;
+const execute = promisify(execFile);
+
+async function runAgentId(args: string[], deadline: number): Promise<string> {
+  const timeout = Math.ceil(deadline - performance.now());
+  if (timeout <= 0) throw new Error("activity update deadline expired");
+  const { stdout } = await execute("agent-id", args, { encoding: "utf8", timeout });
+  return stdout;
 }
 
 function rexExtension(): Record<string, unknown> | undefined {
@@ -147,13 +151,13 @@ function rexExtension(): Record<string, unknown> | undefined {
   }
 }
 
-function lookupIdentity(sessionId: string): IdentityResult {
-  const output = runAgentId(["lookup", "--session-id", sessionId, "--json"]);
+async function lookupIdentity(sessionId: string, deadline: number): Promise<IdentityResult> {
+  const output = await runAgentId(["lookup", "--session-id", sessionId, "--json"], deadline);
   return { output, assignment: parseAssignment(output), registered: false };
 }
 
-function registerIdentity(sessionId: string): IdentityResult {
-  const output = runAgentId(["register", "--session-id", sessionId, "--json"]);
+async function registerIdentity(sessionId: string, deadline: number): Promise<IdentityResult> {
+  const output = await runAgentId(["register", "--session-id", sessionId, "--json"], deadline);
   return { output, assignment: parseAssignment(output), registered: true };
 }
 
@@ -180,25 +184,26 @@ export function buildAnnotateArgs(
   return args;
 }
 
-function annotateIdentity(
+async function annotateIdentity(
   sessionId: string,
   update: ActivityUpdate,
-): IdentityResult {
-  const output = runAgentId(buildAnnotateArgs(sessionId, update));
+  deadline: number,
+): Promise<IdentityResult> {
+  const output = await runAgentId(buildAnnotateArgs(sessionId, update), deadline);
   return { output, assignment: parseAssignment(output), registered: false };
 }
 
-function ensureIdentity(sessionId: string): IdentityResult {
+async function ensureIdentity(sessionId: string, deadline: number): Promise<IdentityResult> {
   try {
-    return lookupIdentity(sessionId);
+    return await lookupIdentity(sessionId, deadline);
   } catch (lookupError) {
     try {
-      return registerIdentity(sessionId);
+      return await registerIdentity(sessionId, deadline);
     } catch (registerError) {
       // A second process may have registered the identity between lookup and
       // register. Retry lookup before reporting a real failure.
       try {
-        return lookupIdentity(sessionId);
+        return await lookupIdentity(sessionId, deadline);
       } catch (retryError) {
         throw new Error(
           `lookup failed: ${lookupError instanceof Error ? lookupError.message : String(lookupError)}; register failed: ${registerError instanceof Error ? registerError.message : String(registerError)}; retry failed: ${retryError instanceof Error ? retryError.message : String(retryError)}`,
@@ -228,33 +233,6 @@ export function sessionFileExtension(
   }
   if (state !== undefined) data.state = state;
   return Object.keys(data).length > 0 ? { [owner]: data } : undefined;
-}
-
-function updateActivityState(
-  host: HostAdapter,
-  context: SessionContext,
-  value: ActivityStateValue,
-): void {
-  const sessionId = context.sessionManager.getSessionId();
-  if (!sessionId) return;
-  try {
-    const { assignment } = ensureIdentity(sessionId);
-    annotateIdentity(sessionId, {
-      cwd: context.cwd,
-      extensions: {
-        ...sessionFileExtension(context, value, host.kind),
-        ...rexExtension(),
-      },
-    });
-    // The slug is what other agents address (`agent-mail send --to <slug>`), so
-    // surface it where a human can read it off the screen. Where and how it
-    // renders is a host concern.
-    host.showIdentity(context, value === "stopped" ? undefined : assignment.slug);
-  } catch (error) {
-    host.showIdentity(context, undefined);
-    const detail = error instanceof Error ? error.message : String(error);
-    console.warn(`agent-id: unable to update the activity state: ${detail}`);
-  }
 }
 
 export const AUTO_SUMMARY_ENTRY_TYPE = "dev.derekstride.agent-id.auto-summary";
@@ -420,6 +398,40 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
   let currentSessionId: string | undefined;
   const summarySessions = new Map<string, SummarySession>();
 
+  // Serialize lifecycle writes so an earlier blocked transition cannot
+  // overwrite a later one. Capture session metadata before yielding.
+  let activity = Promise.resolve();
+  let displayedSessionId: string | undefined;
+  function updateActivityState(active: HostAdapter, context: SessionContext, value: ActivityStateValue) {
+    const sessionId = context.sessionManager.getSessionId();
+    if (!sessionId) return activity;
+    const deadline = performance.now() + HOST_BUDGET_MS;
+    const update = {
+      cwd: context.cwd,
+      extensions: {
+        ...sessionFileExtension(context, value, active.kind),
+        ...rexExtension(),
+      },
+    };
+    if (value === "stopped" || (displayedSessionId && displayedSessionId !== sessionId)) {
+      active.showIdentity(context, undefined);
+      displayedSessionId = undefined;
+    }
+    activity = activity.then(async () => {
+      const { assignment } = await ensureIdentity(sessionId, deadline);
+      if (value !== "stopped" && currentSessionId === sessionId) {
+        active.showIdentity(context, assignment.slug);
+        displayedSessionId = sessionId;
+      }
+      await annotateIdentity(sessionId, update, deadline);
+    }).catch((error) => {
+      // A failed write doesn't invalidate the identity returned by lookup.
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`agent-id: unable to update the activity state: ${detail}`);
+    });
+    return activity;
+  }
+
   function adapter(context: SessionContext): HostAdapter {
     if (!host) {
       host = createHostAdapter(context);
@@ -428,7 +440,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
         beforeSessionChange: abortSummarySession,
         settled: (ctx) => {
           if (ctx.sessionManager.getSessionId() !== currentSessionId) return;
-          updateActivityState(adapter(ctx), ctx, "idle");
+          return updateActivityState(adapter(ctx), ctx, "idle");
         },
       });
     }
@@ -473,11 +485,11 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     session.epoch += 1;
   }
 
-  function activateSession(context: SessionContext): void {
+  function activateSession(context: SessionContext): Promise<void> {
     const active = adapter(context);
     currentSessionId = context.sessionManager.getSessionId();
-    updateActivityState(active, context, "idle");
     restoreSummarySession(context);
+    return updateActivityState(active, context, "idle");
   }
 
   async function maintainAutoSummary(
@@ -515,9 +527,11 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       }
       if (context.sessionManager.getSessionId() !== sessionId) return;
 
-      ensureIdentity(sessionId);
+      const deadline = performance.now() + HOST_BUDGET_MS;
+      await ensureIdentity(sessionId, deadline);
       if (session.epoch !== epoch || controller.signal.aborted) return;
-      annotateIdentity(sessionId, { summary });
+      await annotateIdentity(sessionId, { summary }, deadline);
+      if (session.epoch !== epoch || controller.signal.aborted || currentSessionId !== sessionId) return;
 
       const state: AutoSummaryState = {
         version: 1,
@@ -543,7 +557,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
   pi.on("agent_start", (_event, context) => {
     const active = adapter(context);
     currentSessionId = context.sessionManager.getSessionId();
-    updateActivityState(active, context, "working");
+    return updateActivityState(active, context, "working");
   });
   pi.on("session_shutdown", (event, context) => {
     const active = adapter(context);
@@ -551,6 +565,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     if (active.endsSession(event)) updateActivityState(active, context, "stopped");
     for (const session of summarySessions.values()) session.abort.abort();
     summarySessions.clear();
+    return activity;
   });
 
   pi.on("agent_end", async (event, context) => {
@@ -570,7 +585,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       ) {
         return;
       }
-      if (active.idleOnAgentEnd) updateActivityState(active, context, "idle");
+      if (active.idleOnAgentEnd) await updateActivityState(active, context, "idle");
       await maintainAutoSummary(context, sessionId, session, end, controller, epoch);
     });
     await session.queue;
