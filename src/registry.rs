@@ -124,8 +124,8 @@ impl Registry {
         }
         let root = if let Some(path) = env::var_os("AGENT_ID_HOME") {
             PathBuf::from(path)
-        } else if let Some(path) = env::var_os("XDG_DATA_HOME") {
-            PathBuf::from(path).join("agent-id")
+        } else if let Some(path) = crate::config::absolute_env("XDG_DATA_HOME") {
+            path.join("agent-id")
         } else {
             home_dir()?.join(".local/share/agent-id")
         };
@@ -874,9 +874,8 @@ fn require_nonempty(value: &str, kind: &str) -> Result<String> {
 }
 
 fn home_dir() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is not set; set AGENT_ID_HOME explicitly"))
+    crate::config::absolute_env("HOME")
+        .ok_or_else(|| anyhow!("HOME must be absolute; set AGENT_ID_HOME explicitly"))
 }
 
 #[cfg(test)]

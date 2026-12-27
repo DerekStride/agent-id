@@ -370,3 +370,102 @@ fn initialized_registry_can_read_during_peer_write() {
     assert_eq!(record["session_id"], "saved");
     writer.rollback().unwrap();
 }
+
+#[test]
+fn xdg_registry_and_config_defaults() {
+    for base in ["", "relative", "absolute"] {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let xdg = if base == "absolute" {
+            root.path().join("xdg")
+        } else {
+            base.into()
+        };
+        let (config, data) = if xdg.is_absolute() {
+            (xdg.clone(), xdg.clone())
+        } else {
+            (home.join(".config"), home.join(".local/share"))
+        };
+        std::fs::create_dir_all(config.join("agent-id")).unwrap();
+        std::fs::write(config.join("agent-id/config.toml"), "backend='sqlite'").unwrap();
+        let cmd = || {
+            let mut cmd = default_command(&root);
+            cmd.current_dir(root.path())
+                .env_remove("AGENT_ID_HOME")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("XDG_DATA_HOME", &xdg);
+            cmd
+        };
+        json_run(cmd(), &["register", "default"]);
+        assert!(data.join("agent-id/registry.sqlite3").is_file());
+        json_run(cmd(), &["register", "files", "--backend", "filesystem"]);
+        assert!(data.join("agent-id/by-session/files.json").is_file());
+        let mut custom = cmd();
+        custom.env("AGENT_ID_HOME", root.path().join("override"));
+        json_run(custom, &["register", "override"]);
+        assert!(root.path().join("override/registry.sqlite3").is_file());
+        assert!(!root.path().join("relative").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_symlink_parent_allowed_but_filename_refused() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().unwrap();
+    let parent = root.path().join("alias");
+    symlink(root.path(), &parent).unwrap();
+    let cmd = |name: &str| {
+        let mut cmd = registry_command(&root, "sqlite");
+        cmd.arg("--sqlite-path").arg(parent.join(name));
+        cmd
+    };
+    json_run(cmd("actual.db"), &["register", "initial"]);
+    let target = root.path().join("actual.db");
+    let original = std::fs::read(&target).unwrap();
+    for name in ["actual.db", "missing.db"] {
+        let alias = format!("{name}.link");
+        symlink(name, parent.join(&alias)).unwrap();
+        let out = cmd(&alias).args(["register", "blocked"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("symlink"),
+            "{out:?}"
+        );
+    }
+    assert!(original == std::fs::read(target).unwrap());
+    assert!(!parent.join("missing.db").exists());
+}
+
+#[test]
+fn blocked_writer_refuses_upgraded_component_or_changed_owner() {
+    for change in [
+        "UPDATE agent_tools_schema_versions SET version=2 WHERE tool='agent-id'",
+        "PRAGMA application_id=12345",
+    ] {
+        let root = TempDir::new().unwrap();
+        json_run(registry_command(&root, "sqlite"), &["register", "original"]);
+        let mut db = rusqlite::Connection::open(root.path().join("registry.sqlite3")).unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(change).unwrap();
+        let mut child = registry_command(&root, "sqlite")
+            .args(["register", "blocked"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(child.try_wait().unwrap().is_none());
+        tx.commit().unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM agent_id_assignments", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}

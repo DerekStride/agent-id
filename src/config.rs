@@ -17,11 +17,15 @@ struct Sqlite {
     path: Option<PathBuf>,
 }
 
-pub(crate) fn directory() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
+pub(crate) fn absolute_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .filter(|path| path.is_absolute())
+}
+
+pub(crate) fn directory() -> Option<PathBuf> {
+    absolute_env("XDG_CONFIG_HOME")
+        .or_else(|| absolute_env("HOME").map(|home| home.join(".config")))
         .map(|p| p.join("agent-id"))
 }
 

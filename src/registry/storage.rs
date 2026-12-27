@@ -89,13 +89,20 @@ impl Local for Sqlite {
         write: bool,
         operation: impl FnOnce(&dyn Store) -> Result<T>,
     ) -> Result<T> {
-        let path = &std::path::absolute(&self.0)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let absolute = std::path::absolute(&self.0)?;
+        let parent = absolute.parent().context("expected a SQLite filename")?;
+        fs::create_dir_all(parent)?;
+        // Resolve directory aliases (including macOS /var), never the final
+        // component. NOFOLLOW also protects the gap between check and open.
+        let path = &parent
+            .canonicalize()?
+            .join(absolute.file_name().context("expected a SQLite filename")?);
+        if path.is_symlink() {
+            bail!("SQLite filename cannot be a symlink: {}", path.display());
         }
-        // Treat paths literally, including filenames beginning with "file:".
+        use rusqlite::OpenFlags as Flags;
         let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+            Flags::SQLITE_OPEN_READ_WRITE | Flags::SQLITE_OPEN_CREATE | Flags::SQLITE_OPEN_NOFOLLOW;
         let mut db = Connection::open_with_flags(path, flags)
             .with_context(|| format!("open {}", path.display()))?;
         db.busy_timeout(BUSY_TIMEOUT)?;
@@ -121,7 +128,10 @@ impl Local for Sqlite {
             TransactionBehavior::Deferred
         })?;
         // A concurrent upgrade can occur between bootstrap and this snapshot.
-        check_version(component_version(&tx)?.context("missing Agent ID schema version")?)?;
+        anyhow::ensure!(
+            registry_ready(&tx, path)?,
+            "missing Agent ID schema version"
+        );
         let result = operation(&*tx)?;
         tx.commit()?;
         Ok(result)
@@ -137,15 +147,24 @@ fn registry_ready(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<bool> {
     let global_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     // A new database can have an in-memory page under BEGIN IMMEDIATE.
     // Only take ownership of a still-empty file under the writer lock.
-    if id == 0 && global_version == 0 && fs::metadata(path)?.len() == 0 {
+    if id == 0
+        && global_version == 0
+        && fs::metadata(path)?.len() == 0
+        && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
         return Ok(false);
     } else if id != APPLICATION_ID || global_version != 0 {
         bail!("not an agent-tools database; choose a new --sqlite-path or deliberately export and import data with compatible tools");
     }
 
-    let has_versions:bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_tools_schema_versions')",
-        [], |row| row.get(0))?;
+    let has_versions: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='agent_tools_schema_versions')",
+        [],
+        |row| row.get(0),
+    )?;
     if !has_versions {
         return Ok(false);
     }
