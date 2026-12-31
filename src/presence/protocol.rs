@@ -120,6 +120,8 @@ pub struct UpdatePresenceRequest {
     /// Publisher instance that acquired this lease.
     pub activation_id: String,
     pub generation: u64,
+    /// Monotonically increasing snapshot number within this lease (starts at 1).
+    pub sequence: u64,
     /// Full current snapshot; never apply as a historical transition.
     pub activity: ActivityStateValue,
     #[serde(default, skip_serializing_if = "Option::is_none")]

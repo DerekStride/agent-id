@@ -76,14 +76,14 @@ Open body:
 Renew/update body:
 
 ```json
-{"lease_id":"opaque-server-value","activation_id":"runtime-uuid","generation":8,"activity":"working","observed_at":"2026-12-31T01:00:30Z","location":{"cwd":"/home/alice/project","verified_locator":"mux-session-opaque"}}
+{"lease_id":"opaque-server-value","activation_id":"runtime-uuid","generation":8,"sequence":1,"activity":"working","observed_at":"2026-12-31T01:00:30Z","location":{"cwd":"/home/alice/project","verified_locator":"mux-session-opaque"}}
 ```
 
 Close body is `{"lease_id":"opaque-server-value","activation_id":"runtime-uuid","generation":8}`. PUT replaces activity/location and renews; DELETE closes conditionally and returns `204 No Content` on success.
 
-`PUT` renews and replaces the complete current activity snapshot. Omitted `observed_at` means server receive time. Activity is descriptive state (`working`, `idle`, `waiting`, `blocked`, `stopped`, `unknown`), not proof of liveness. Liveness is determined only by the current, unexpired lease. Every successful update sets `activity_updated_at` to the server receive time; clients must send their current state after reconnect rather than replaying queued transitions. Lease renewal must not change the durable assignment timestamp, alias, summary, or discovery ordering.
+`PUT` renews and replaces the complete current activity snapshot. The publisher assigns increasing positive `sequence` numbers per lease, including for heartbeats. For a current, unexpired lease, a sequence at or below the last accepted number is a successful no-op: it cannot replace activity or extend expiry. A timed-out request can arrive after a newer snapshot without undoing it. Activity is descriptive state (`working`, `idle`, `waiting`, `blocked`, `stopped`, `unknown`), not proof of liveness. Update timestamps and expiry use the server clock. Lease renewal does not change the durable assignment timestamp, alias, summary, or discovery ordering.
 
-A lease update or close succeeds only when lease ID, activation ID, and generation match the currently active lease and the authenticated machine owns the address. An update/close for the current lease after its deadline returns `409 expired_lease`; one targeting a superseded lease returns `409 stale_lease`. Both change nothing. A successful open allocates `expected_generation + 1`, so a delayed request from an older process cannot resurrect or hide the newer instance. An expired activation may reacquire only if the latest generation still matches its fresh read; a superseded activation cannot fight a newer one. Clients must stop using the prior token after receiving a successful open.
+A lease update or close succeeds only when lease ID, activation ID, and generation match the currently active lease and the authenticated machine owns the address. An update/close for the current lease after its deadline returns `409 expired_lease`; one targeting a superseded lease returns `409 stale_lease`. Both change nothing. A successful open allocates `expected_generation + 1`, so a delayed request from an older process cannot resurrect or hide the newer instance. After expiry, an incumbent may reacquire with a new attempt ID only if the latest generation still equals the incumbent's prior generation. A superseded activation must stop publishing until a new explicit lifecycle activation. Clients must stop using the prior token after receiving a successful open.
 
 Clean shutdown closes the current lease. Abrupt shutdown/network loss is represented by expiry. Reconnect opens a fresh lease with a full current snapshot. `register`, `lookup`, `annotate`, and `discover` do not renew leases. Offline records retain durable identity and summary; they do not retain a live activity claim. `last_seen_at` is the last server-observed successful open or renewal, not a client timestamp.
 
@@ -101,12 +101,12 @@ Error body:
 | 401 | `unauthorized` | Missing/invalid credential; do not retry without fixing credentials |
 | 403 | `forbidden` | Authenticated publisher does not own target machine; do not retry unchanged |
 | 404 | `not_found` | Exact address or alias does not exist; do not create a substitute identity during lookup |
-| 409 | `conflict`, `stale_lease`, or `expired_lease` | Durable uniqueness conflict, superseded lease, or elapsed lease deadline; stale/expired publishers must open a new lease with a new attempt ID and current snapshot |
+| 409 | `conflict`, `stale_lease`, or `expired_lease` | Durable uniqueness conflict, superseded lease, or elapsed lease deadline; superseded publishers stop; an expired incumbent may reacquire if the generation is unchanged |
 | 501 | `unsupported` | Version/operation unsupported; do not retry unchanged |
 | 503 | `unavailable` | Transient service/storage failure; bounded exponential backoff with jitter, honoring `Retry-After` |
 | 500 | `internal` | Unexpected server failure; bounded retry only for idempotent requests |
 
-Network timeout, TLS failure, and 5xx responses are explicit registry failures. Clients must not silently fall back to a local registry, because that would create divergent identities. Register and summary updates are retry-safe. Presence `POST` retries with the same `client_attempt_id`; a stale/expired result requires an intentional new attempt ID. Presence `PUT` retries with the same token and full current snapshot; `409 stale_lease` or `409 expired_lease` requires a fresh open, never an unguarded replay. Use bounded connection and total request deadlines. Do not retry authentication, validation, unsupported, or not-found errors.
+Network timeout, TLS failure, and 5xx responses are explicit registry failures. Clients must not silently fall back to a local registry, because that would create divergent identities. Register and summary updates are retry-safe. An ambiguous presence `POST` retry uses the same `client_attempt_id`, generation, and body. A presence `PUT` retry uses the same lease ID, sequence, and body; a newer snapshot uses a higher sequence. Never restart a superseded activation after a `409 stale_lease`. Use bounded connection and total request deadlines. Do not retry authentication, validation, unsupported, or not-found errors.
 
 ## Rust types
 
