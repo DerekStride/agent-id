@@ -31,7 +31,7 @@ The top-level state is materialized from live Herdr or Rex runtime state first, 
 
 ## HTTP registry presence
 
-The preceding local registry rules apply to the filesystem and SQLite backends. With the HTTP backend, `agent-id discover --json` is fleet-wide, even from Rex or Herdr. Default discovery shows sessions with live leases; `--all` includes offline assignments. An idle agent is live, and an expired lease does not mean the agent stopped cleanly. Use the returned `address.machine` and `address.session_file` for machine addressing. A name or slug is a lookup alias, not a routing address.
+The preceding local registry rules apply to the filesystem and SQLite backends. With the HTTP backend, `agent-id discover --json` returns a fleet-wide `agents` array inside a JSON object, even from Rex or Herdr. Default discovery shows sessions with live leases; `--all` includes offline assignments. An idle agent is live, and an expired lease does not mean the agent stopped cleanly. Use the returned `address.machine` and `address.session_file` for machine addressing. A name or slug is a lookup alias, not a routing address.
 
 Use `agent-id lookup ALIAS --json` or `agent-id lookup --machine NAME --session-file PATH --json`. `agent-id current --json` uses the local configured machine and `AGENT_ID_SESSION_FILE`. The extension registers the session and maintains its lease. HTTP annotation supports summaries only; remote pruning is not supported. Registry errors are not empty results, and a live remote identity does not imply AgentMail can deliver to it.
 

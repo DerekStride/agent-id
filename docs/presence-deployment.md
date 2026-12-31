@@ -34,6 +34,7 @@ Every enrolled publisher can read the fleet, including summaries and absolute se
 From the Agent ID checkout, install the standalone server with `cargo install --locked --path . --bin agent-id-server`. Then run:
 
 ```sh
+umask 077
 agent-id-server \
   --sqlite-path "$HOME/.local/share/agent-id/presence.sqlite3" \
   --credentials-file "$HOME/.config/agent-id/presence-publishers.toml"
