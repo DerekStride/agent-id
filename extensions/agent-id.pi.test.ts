@@ -15,6 +15,7 @@ import agentIdExtension, {
   AUTO_SUMMARY_MAX_CHARS,
   buildAnnotateArgs,
   buildSummaryInput,
+  classifyPresenceError,
   createHostAdapter,
   isOmpContext,
   latestExchange,
@@ -215,6 +216,13 @@ function agentEnd(turn: number, request = `request ${turn}`) {
     ],
   };
 }
+
+test("retries plain proxy failures and preserves Retry-After without retrying auth failures", () => {
+  const proxyError = classifyPresenceError({ stderr: "HTTP registry returned status 503 Service Unavailable [retry_after_seconds=42]" });
+  assert.ok("retryAfterMs" in proxyError);
+  assert.equal(proxyError.retryAfterMs, 42_000);
+  assert.equal("retryAfterMs" in classifyPresenceError({ stderr: "HTTP registry returned status 401 Unauthorized" }), false);
+});
 
 describe("activity state contract", () => {
   test("exposes stable lifecycle values", () => {

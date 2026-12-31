@@ -279,17 +279,18 @@ function remoteDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function classifyPresenceError(error: unknown): Error {
+export function classifyPresenceError(error: unknown): Error {
   const detail = remoteDetail(error);
   const apiError = /HTTP registry ([a-z_]+):/.exec(detail)?.[1];
   if (apiError === "stale_lease") return new PresenceSupersededError();
   if (apiError === "expired_lease") return new PresenceExpiredError();
-  if (apiError === "unavailable" || apiError === "internal") {
+  const proxyFailure = /HTTP registry returned status (?:429|500|502|503|504)\b/.test(detail);
+  if (apiError === "unavailable" || apiError === "internal" || proxyFailure) {
     const seconds = Number(/\[retry_after_seconds=(\d+)\]/.exec(detail)?.[1] ?? 0);
     const delay = Math.min(seconds * 1000, 2_147_483_647);
     return new PresenceTransientError(delay, detail);
   }
-  if (detail.includes("HTTP registry request failed") || /timed out|aborted/i.test(detail)) {
+  if (/HTTP registry request failed|read HTTP registry response|timed out|aborted/i.test(detail)) {
     return new PresenceTransientError(0, detail);
   }
   return new PresencePermanentError(detail);
