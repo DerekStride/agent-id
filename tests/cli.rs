@@ -41,6 +41,129 @@ fn json_run(mut cmd: Command, args: &[&str]) -> Value {
 }
 
 #[test]
+fn presence_probe_reports_effective_backend_without_network() {
+    let root = TempDir::new().unwrap();
+    let local = default_command(&root)
+        .args(["presence", "probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(local.status.success(), "{local:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&local.stdout).unwrap(),
+        serde_json::json!({"http": false})
+    );
+
+    let http = default_command(&root)
+        .args(["--backend", "http", "presence", "probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(http.status.success(), "{http:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&http.stdout).unwrap(),
+        serde_json::json!({"http": true})
+    );
+}
+
+#[test]
+fn http_register_uses_configured_token_and_structured_response() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length: ")
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .unwrap();
+        let mut body_bytes = vec![0; content_length];
+        stream.read_exact(&mut body_bytes).unwrap();
+        assert!(headers.starts_with("post /v1/agent-id/assignments "));
+        assert!(headers.contains("authorization: bearer mock-secret"));
+        let body = r#"{"address":{"machine":"laptop-a","session_file":"/tmp/session.json"},"name":"calm-fox","slug":"calm-fox","realm":"earth","harness_id":"harness-id","created_at":"2026-12-31T01:00:00Z","updated_at":"2026-12-31T01:00:00Z","summary":null}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let root = TempDir::new().unwrap();
+    let token = root.path().join("credential");
+    std::fs::write(&token, "mock-secret\n").unwrap();
+    let output = default_command(&root)
+        .env("AGENT_ID_HTTP_URL", format!("http://{address}"))
+        .env("AGENT_ID_MACHINE", "laptop-a")
+        .env("AGENT_ID_HTTP_CREDENTIAL_FILE", &token)
+        .args([
+            "--backend",
+            "http",
+            "register",
+            "--session-file",
+            "/tmp/session.json",
+            "--harness-id",
+            "harness-id",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["address"]["machine"], "laptop-a");
+    assert_eq!(value["address"]["session_file"], "/tmp/session.json");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("mock-secret"));
+}
+
+#[test]
+fn http_retry_after_cannot_extend_the_cli_deadline() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        let body = r#"{"error":"unavailable","message":"busy"}"#;
+        write!(stream, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let root = TempDir::new().unwrap();
+    let token = root.path().join("credential");
+    std::fs::write(&token, "mock-secret\n").unwrap();
+    assert_cmd::Command::from_std(default_command(&root))
+        .env("AGENT_ID_HTTP_URL", format!("http://{address}"))
+        .env("AGENT_ID_MACHINE", "laptop-a")
+        .env("AGENT_ID_HTTP_CREDENTIAL_FILE", &token)
+        .args(["--backend", "http", "lookup", "alias"])
+        .timeout(Duration::from_secs(3))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "HTTP registry unavailable: busy [retry_after_seconds=86400]",
+        ));
+    server.join().unwrap();
+}
+
+#[test]
 fn selection_is_explicit_and_isolated() {
     let root = TempDir::new().unwrap();
     let failed = default_command(&root)
@@ -48,7 +171,7 @@ fn selection_is_explicit_and_isolated() {
         .output()
         .unwrap();
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("HTTP backend not implemented"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("HTTP backend requires http.url"));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     let a = json_run(default_command(&root), &["register", "only-files"]);
     assert!(!root.path().join("registry.sqlite3").exists());
@@ -191,7 +314,7 @@ fn backend_and_filename_precedence() {
         .args(["register", "ignored"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP backend not implemented"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP backend requires http.url"));
     assert!(!configured.exists());
     assert!(!root.path().join("by-session").exists());
     let mut files = cmd();

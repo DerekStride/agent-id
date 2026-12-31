@@ -3,6 +3,15 @@ import { promisify } from "node:util";
 import path from "node:path";
 
 import {
+  createPresenceController,
+  PresenceExpiredError,
+  PresencePermanentError,
+  PresenceSupersededError,
+  PresenceTransientError,
+  type PresenceSnapshot,
+  type PresenceTransport,
+} from "./lib/presence.ts";
+import {
   AGENT_ID_CURRENT_COMMAND,
   createHostAdapter,
   type ExtensionAPI,
@@ -62,6 +71,14 @@ type Assignment = {
   realm: string;
 };
 
+type RemoteLease = {
+  leaseId: string;
+  generation: number;
+  activationId: string;
+  sessionId: string;
+  sessionFile: string;
+};
+
 type IdentityResult = {
   output: string;
   assignment: Assignment;
@@ -82,18 +99,29 @@ function requiredString(value: Record<string, unknown>, key: string): string {
   return result;
 }
 
-function parseAssignment(output: string): Assignment {
+function parseAssignment(output: string, fallbackSessionId?: string): Assignment {
   const value: unknown = JSON.parse(output);
   if (typeof value !== "object" || value === null) {
     throw new Error("agent-id JSON output is not an object");
   }
-  const record = value as Record<string, unknown>;
+  const root = value as Record<string, unknown>;
+  const record =
+    typeof root.assignment === "object" && root.assignment !== null
+      ? (root.assignment as Record<string, unknown>)
+      : root;
+  const name = requiredString(record, "name");
+  const sessionId =
+    (typeof record.session_id === "string" && record.session_id) ||
+    (typeof record.harness_id === "string" && record.harness_id) ||
+    fallbackSessionId;
+  if (!sessionId) throw new Error("agent-id JSON field session_id is missing or invalid");
+  const names = name.split(/\s+of\s+/, 2);
   return {
-    session_id: requiredString(record, "session_id"),
-    name: requiredString(record, "name"),
+    session_id: sessionId,
+    name,
     slug: requiredString(record, "slug"),
-    first_name: requiredString(record, "first_name"),
-    family_name: requiredString(record, "family_name"),
+    first_name: typeof record.first_name === "string" ? record.first_name : (names[0] ?? name),
+    family_name: typeof record.family_name === "string" ? record.family_name : (names[1] ?? ""),
     realm: requiredString(record, "realm"),
   };
 }
@@ -103,10 +131,19 @@ function parseAssignment(output: string): Assignment {
 const HOST_BUDGET_MS = 20_000;
 const execute = promisify(execFile);
 
-async function runAgentId(args: string[], deadline: number): Promise<string> {
+async function runAgentId(
+  args: string[],
+  deadline: number,
+  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<string> {
   const timeout = Math.ceil(deadline - performance.now());
   if (timeout <= 0) throw new Error("activity update deadline expired");
-  const { stdout } = await execute("agent-id", args, { encoding: "utf8", timeout });
+  const { stdout } = await execute("agent-id", args, {
+    encoding: "utf8",
+    timeout,
+    env: options.env,
+    signal: options.signal,
+  });
   return stdout;
 }
 
@@ -188,12 +225,25 @@ async function annotateIdentity(
   sessionId: string,
   update: ActivityUpdate,
   deadline: number,
+  remote?: { sessionFile: string },
 ): Promise<IdentityResult> {
+  if (remote) {
+    const args = ["annotate", "--session-file", remote.sessionFile, "--json"];
+    if (update.summary !== undefined) args.push("--summary", update.summary);
+    if (update.clear_summary) args.push("--clear-summary");
+    const output = await runAgentId(args, deadline, {
+      env: remoteEnvironment(sessionId, remote.sessionFile),
+    });
+    return { output, assignment: parseAssignment(output, sessionId), registered: false };
+  }
   const output = await runAgentId(buildAnnotateArgs(sessionId, update), deadline);
   return { output, assignment: parseAssignment(output), registered: false };
 }
 
-async function ensureIdentity(sessionId: string, deadline: number): Promise<IdentityResult> {
+async function ensureIdentity(
+  sessionId: string,
+  deadline: number,
+): Promise<IdentityResult> {
   try {
     return await lookupIdentity(sessionId, deadline);
   } catch (lookupError) {
@@ -211,6 +261,225 @@ async function ensureIdentity(sessionId: string, deadline: number): Promise<Iden
       }
     }
   }
+}
+
+function remoteEnvironment(sessionId: string, sessionFile: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    AGENT_ID_SESSION_ID: sessionId,
+    AGENT_ID_SESSION_FILE: sessionFile,
+  };
+}
+
+function remoteDetail(error: unknown): string {
+  if (typeof error === "object" && error !== null && "stderr" in error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function classifyPresenceError(error: unknown): Error {
+  const detail = remoteDetail(error);
+  const apiError = /HTTP registry ([a-z_]+):/.exec(detail)?.[1];
+  if (apiError === "stale_lease") return new PresenceSupersededError();
+  if (apiError === "expired_lease") return new PresenceExpiredError();
+  const proxyFailure = /HTTP registry returned status (?:429|500|502|503|504)\b/.test(detail);
+  if (apiError === "unavailable" || apiError === "internal" || proxyFailure) {
+    const seconds = Number(/\[retry_after_seconds=(\d+)\]/.exec(detail)?.[1] ?? 0);
+    const delay = Math.min(seconds * 1000, 2_147_483_647);
+    return new PresenceTransientError(delay, detail);
+  }
+  if (/HTTP registry request failed|read HTTP registry response|timed out|aborted/i.test(detail)) {
+    return new PresenceTransientError(0, detail);
+  }
+  return new PresencePermanentError(detail);
+}
+
+function cliJson<T>(output: string): T {
+  try {
+    return JSON.parse(output) as T;
+  } catch {
+    throw new PresencePermanentError("agent-id presence command returned invalid JSON");
+  }
+}
+
+function createCliPresenceTransport(
+  register: (snapshot: PresenceSnapshot, signal: AbortSignal) => Promise<void>,
+): PresenceTransport {
+  type OpenPlan = { generation: number; snapshot: PresenceSnapshot };
+  const plans = new Map<string, OpenPlan>();
+  const generations = new Map<string, { generation: number; sessionFile: string }>();
+  const planKey = (activationId: string, attemptId: string) => `${activationId}::${attemptId}`;
+  const forgetActivation = (activationId: string) => {
+    generations.delete(activationId);
+    const prefix = `${activationId}::`;
+    for (const key of plans.keys()) {
+      if (key.startsWith(prefix)) plans.delete(key);
+    }
+  };
+  const invoke = async (
+    snapshot: PresenceSnapshot,
+    args: string[],
+    signal: AbortSignal,
+  ) => {
+    try {
+      return await runAgentId(args, performance.now() + HOST_BUDGET_MS, {
+        env: remoteEnvironment(snapshot.sessionId, snapshot.sessionFile),
+        signal,
+      });
+    } catch (error) {
+      throw classifyPresenceError(error);
+    }
+  };
+  const updateArgs = (
+    lease: RemoteLease,
+    sequence: number,
+    snapshot: PresenceSnapshot,
+  ) => {
+    const args = [
+      "presence", "update",
+      "--lease-id", lease.leaseId,
+      "--activation-id", lease.activationId,
+      "--generation", String(lease.generation),
+      "--sequence", String(sequence),
+      "--activity", snapshot.activity,
+      "--json",
+    ];
+    if (snapshot.locator?.cwd !== undefined) args.push("--cwd", snapshot.locator.cwd);
+    if (snapshot.locator?.verifiedLocator !== undefined) {
+      args.push("--locator", snapshot.locator.verifiedLocator);
+    }
+    return args;
+  };
+  return {
+    async publish(snapshot, request) {
+      const key = planKey(request.activationId, request.attemptId);
+      let plan = plans.get(key);
+      if (!plan) {
+        await register(snapshot, request.signal);
+        if (request.signal.aborted) throw new Error("presence registration aborted");
+        const previous = generations.get(request.activationId);
+        if (previous && previous.sessionFile !== snapshot.sessionFile) {
+          throw new PresenceSupersededError();
+        }
+        const output = await invoke(
+          snapshot,
+          ["presence", "generation", "--session-file", snapshot.sessionFile, "--json"],
+          request.signal,
+        );
+        if (request.signal.aborted) throw new Error("presence acquisition aborted");
+        const observed = cliJson<{ generation: number }>(output).generation;
+        if (!Number.isSafeInteger(observed) || observed < 0) {
+          throw new PresencePermanentError("presence generation response is invalid");
+        }
+        if (previous && observed !== previous.generation) throw new PresenceSupersededError();
+        plan = {
+          generation: previous?.generation ?? observed,
+          snapshot: { ...snapshot, locator: snapshot.locator ? { ...snapshot.locator } : undefined },
+        };
+        plans.set(key, plan);
+      }
+      if (request.signal.aborted) throw new Error("presence acquisition aborted");
+      const args = [
+        "presence", "open",
+        "--session-file", plan.snapshot.sessionFile,
+        "--generation", String(plan.generation),
+        "--activation-id", request.activationId,
+        "--attempt-id", request.attemptId,
+        "--activity", plan.snapshot.activity,
+        "--json",
+      ];
+      if (plan.snapshot.locator?.cwd !== undefined) args.push("--cwd", plan.snapshot.locator.cwd);
+      if (plan.snapshot.locator?.verifiedLocator !== undefined) {
+        args.push("--locator", plan.snapshot.locator.verifiedLocator);
+      }
+      let output: string;
+      try {
+        output = await invoke(plan.snapshot, args, request.signal);
+      } catch (error) {
+        // An expired idempotent replay proves the original open advanced the
+        // fence once. Preserve that incumbent generation for the next CAS.
+        if (error instanceof PresenceExpiredError) {
+          generations.set(request.activationId, {
+            generation: plan.generation + 1,
+            sessionFile: plan.snapshot.sessionFile,
+          });
+        } else if (error instanceof PresenceSupersededError) {
+          forgetActivation(request.activationId);
+        }
+        throw error;
+      }
+      const opened = cliJson<{ lease_id: string; generation: number; activation_id: string }>(output);
+      if (
+        typeof opened.lease_id !== "string" ||
+        !Number.isSafeInteger(opened.generation) ||
+        opened.activation_id !== request.activationId
+      ) {
+        throw new PresencePermanentError("presence open response is invalid");
+      }
+      generations.set(request.activationId, {
+        generation: opened.generation,
+        sessionFile: plan.snapshot.sessionFile,
+      });
+      return {
+        leaseId: opened.lease_id,
+        generation: opened.generation,
+        activationId: opened.activation_id,
+        sessionId: plan.snapshot.sessionId,
+        sessionFile: plan.snapshot.sessionFile,
+      } satisfies RemoteLease;
+    },
+    async update(handle, activationId, sequence, snapshot, signal) {
+      const lease = handle as RemoteLease;
+      if (
+        lease.activationId !== activationId ||
+        lease.sessionFile !== snapshot.sessionFile ||
+        lease.sessionId !== snapshot.sessionId
+      ) throw new PresencePermanentError("presence activation mismatch");
+      try {
+        await invoke(snapshot, updateArgs(lease, sequence, snapshot), signal);
+      } catch (error) {
+        if (error instanceof PresenceSupersededError) forgetActivation(activationId);
+        throw error;
+      }
+    },
+    async renew(handle, activationId, sequence, snapshot, signal) {
+      const lease = handle as RemoteLease;
+      if (
+        lease.activationId !== activationId ||
+        lease.sessionFile !== snapshot.sessionFile ||
+        lease.sessionId !== snapshot.sessionId
+      ) throw new PresencePermanentError("presence activation mismatch");
+      // The CLI renew form omits location. Use its complete PUT/update form so
+      // heartbeat always publishes the latest activity and location snapshot.
+      try {
+        await invoke(snapshot, updateArgs(lease, sequence, snapshot), signal);
+      } catch (error) {
+        if (error instanceof PresenceSupersededError) forgetActivation(activationId);
+        throw error;
+      }
+    },
+    async stop(handle, activationId, signal) {
+      const lease = handle as RemoteLease;
+      if (lease.activationId !== activationId) throw new PresencePermanentError("presence activation mismatch");
+      try {
+        await invoke(snapshotForLease(lease), [
+          "presence", "close",
+          "--lease-id", lease.leaseId,
+          "--activation-id", activationId,
+          "--generation", String(lease.generation),
+          "--json",
+        ], signal);
+      } finally {
+        forgetActivation(activationId);
+      }
+    },
+  };
+}
+
+function snapshotForLease(lease: RemoteLease): PresenceSnapshot {
+  return { sessionId: lease.sessionId, sessionFile: lease.sessionFile, activity: "stopped" };
 }
 
 export function sessionFileExtension(
@@ -397,17 +666,75 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
   let host: HostAdapter | undefined;
   let currentSessionId: string | undefined;
   const summarySessions = new Map<string, SummarySession>();
+  let backendMode: "http" | "local" | undefined;
+  let backendProbe: Promise<boolean> | undefined;
+  let presenceController: ReturnType<typeof createPresenceController> | undefined;
+  const remoteAssignments = new Map<string, { sessionId: string; assignment: Assignment }>();
+  let lifecycleEpoch = 0;
+  let remoteContext: { sessionId: string; sessionFile: string; context: SessionContext; host: HostAdapter } | undefined;
+
+  async function isHttpBackend(deadline: number): Promise<boolean> {
+    if (backendMode) return backendMode === "http";
+    backendProbe ??= runAgentId(["presence", "probe", "--json"], deadline)
+      .then((output) => {
+        const response = cliJson<{ http?: unknown }>(output);
+        backendMode = response.http === true ? "http" : "local";
+        return backendMode === "http";
+      })
+      .catch(() => {
+        // Old binaries and local backends do not recognize this no-network probe.
+        backendMode = "local";
+        return false;
+      });
+    return backendProbe;
+  }
+
+  function showRemoteIdentity(snapshot: PresenceSnapshot, assignment: Assignment): void {
+    if (!remoteContext || remoteContext.sessionId !== snapshot.sessionId ||
+        remoteContext.sessionFile !== snapshot.sessionFile) return;
+    remoteContext.host.showIdentity(remoteContext.context, assignment.slug);
+    displayedSessionId = snapshot.sessionId;
+  }
+
+  // Register inside the bounded publisher operation so an idle session can
+  // retry initial registration after an outage without another host event.
+  async function registerRemote(snapshot: PresenceSnapshot, signal: AbortSignal): Promise<void> {
+    const { sessionId, sessionFile } = snapshot;
+    if (remoteAssignments.get(sessionFile)?.sessionId === sessionId) return;
+    try {
+      const epoch = lifecycleEpoch;
+      const output = await runAgentId(
+        ["register", "--session-file", sessionFile, "--harness-id", sessionId, "--json"],
+        performance.now() + HOST_BUDGET_MS,
+        { env: remoteEnvironment(sessionId, sessionFile), signal },
+      );
+      if (signal.aborted || epoch !== lifecycleEpoch) return;
+      const assignment = parseAssignment(output, sessionId);
+      remoteAssignments.set(sessionFile, { sessionId, assignment });
+      showRemoteIdentity(snapshot, assignment);
+    } catch (error) {
+      throw classifyPresenceError(error);
+    }
+  }
 
   // Serialize lifecycle writes so an earlier blocked transition cannot
   // overwrite a later one. Capture session metadata before yielding.
   let activity = Promise.resolve();
   let displayedSessionId: string | undefined;
-  function updateActivityState(active: HostAdapter, context: SessionContext, value: ActivityStateValue) {
+  function updateActivityState(
+    active: HostAdapter,
+    context: SessionContext,
+    value: ActivityStateValue,
+    activating = false,
+  ) {
     const sessionId = context.sessionManager.getSessionId();
     if (!sessionId) return activity;
+    const epoch = lifecycleEpoch;
     const deadline = performance.now() + HOST_BUDGET_MS;
+    const sessionFile = active.sessionFile(context);
+    const cwd = context.cwd;
     const update = {
-      cwd: context.cwd,
+      cwd,
       extensions: {
         ...sessionFileExtension(context, value, active.kind),
         ...rexExtension(),
@@ -418,7 +745,26 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       displayedSessionId = undefined;
     }
     activity = activity.then(async () => {
+      if (await isHttpBackend(deadline)) {
+        if (value === "stopped") {
+          await presenceController?.shutdown();
+          return;
+        }
+        if (epoch !== lifecycleEpoch || currentSessionId !== sessionId || !sessionFile) return;
+        presenceController ??= createPresenceController({
+          transport: createCliPresenceTransport(registerRemote),
+          operationTimeoutMs: 3_000,
+        });
+        remoteContext = { sessionId, sessionFile, context, host: active };
+        const snapshot: PresenceSnapshot = { sessionId, sessionFile, activity: value, locator: { cwd } };
+        const cached = remoteAssignments.get(sessionFile);
+        if (cached?.sessionId === sessionId) showRemoteIdentity(snapshot, cached.assignment);
+        if (activating) presenceController.activate(snapshot);
+        else presenceController.report(snapshot);
+        return;
+      }
       const { assignment } = await ensureIdentity(sessionId, deadline);
+      if (value !== "stopped" && (epoch !== lifecycleEpoch || currentSessionId !== sessionId)) return;
       if (value !== "stopped" && currentSessionId === sessionId) {
         active.showIdentity(context, assignment.slug);
         displayedSessionId = sessionId;
@@ -487,9 +833,12 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
 
   function activateSession(context: SessionContext): Promise<void> {
     const active = adapter(context);
+    void presenceController?.switchTo();
+    remoteContext = undefined;
+    lifecycleEpoch += 1;
     currentSessionId = context.sessionManager.getSessionId();
     restoreSummarySession(context);
-    return updateActivityState(active, context, "idle");
+    return updateActivityState(active, context, "idle", true);
   }
 
   async function maintainAutoSummary(
@@ -528,9 +877,13 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       if (context.sessionManager.getSessionId() !== sessionId) return;
 
       const deadline = performance.now() + HOST_BUDGET_MS;
-      await ensureIdentity(sessionId, deadline);
+      const sessionFile = adapter(context).sessionFile(context);
+      const http = await isHttpBackend(deadline);
       if (session.epoch !== epoch || controller.signal.aborted) return;
-      await annotateIdentity(sessionId, { summary }, deadline);
+      if (http && (!sessionFile || remoteAssignments.get(sessionFile)?.sessionId !== sessionId)) return;
+      if (!http) await ensureIdentity(sessionId, deadline);
+      if (session.epoch !== epoch || controller.signal.aborted) return;
+      await annotateIdentity(sessionId, { summary }, deadline, http && sessionFile ? { sessionFile } : undefined);
       if (session.epoch !== epoch || controller.signal.aborted || currentSessionId !== sessionId) return;
 
       const state: AutoSummaryState = {
@@ -559,13 +912,26 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     currentSessionId = context.sessionManager.getSessionId();
     return updateActivityState(active, context, "working");
   });
-  pi.on("session_shutdown", (event, context) => {
+  pi.on("session_shutdown", async (event, context) => {
     const active = adapter(context);
+    const endsSession = active.endsSession(event);
+    const previousActivity = activity;
+    const closePresence = presenceController?.shutdown() ?? Promise.resolve();
+    remoteContext = undefined;
+    lifecycleEpoch += 1;
     currentSessionId = undefined;
-    if (active.endsSession(event)) updateActivityState(active, context, "stopped");
     for (const session of summarySessions.values()) session.abort.abort();
     summarySessions.clear();
-    return activity;
+    await previousActivity;
+    if (endsSession) {
+      if (backendMode === "http") {
+        active.showIdentity(context, undefined);
+        displayedSessionId = undefined;
+      } else {
+        await updateActivityState(active, context, "stopped");
+      }
+    }
+    await closePresence;
   });
 
   pi.on("agent_end", async (event, context) => {

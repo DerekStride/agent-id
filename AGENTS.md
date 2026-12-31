@@ -88,7 +88,7 @@ Prints the agent-facing workflow and command contract. `--prelude` omits the com
 
 ## OMP and Pi extension implementation
 
-`extensions/agent-id.ts` is the shared companion extension for OMP and Pi. It reads the authoritative session ID and working directory from the host, invokes the `agent-id` binary from `PATH` with explicit arguments, parses the returned assignment, and manages session lifecycle and summaries. Lifecycle signals and the session file are stored under `extensions.omp` on OMP and `extensions.pi` on Pi; Herdr discovery reads both namespaces.
+`extensions/agent-id.ts` is the shared companion extension for OMP and Pi. It reads the authoritative session ID and working directory from the host, invokes the `agent-id` binary from `PATH` with explicit arguments, parses the returned assignment, and manages session lifecycle and summaries. With a local backend, lifecycle signals and the session file are stored under `extensions.omp` on OMP and `extensions.pi` on Pi; Herdr discovery reads both namespaces. With HTTP, the extension publishes a fleet-visible lease instead of writing local signals.
 
 | Host event | Extension behavior |
 |---|---|
@@ -107,14 +107,14 @@ Presentation of the slug is a host-adapter concern (`HostAdapter.showIdentity`).
 Host differences live in `extensions/lib/host.ts`; the shared workflow in `extensions/agent-id.ts` sees one contract. Detect the host from verified context capabilities, never from process environment markers (`AI_AGENT`, `PI_*`), which nested hosts inherit: OMP exposes both `ctx.models.resolve()` and `ctx.modelRegistry.resolver()`; otherwise the Pi adapter is used.
 
 - Lifecycle: OMP emits `session_switch` (new, resume, fork) from session replacement, `session_branch` from `branch()`/`branchFromBtw()` (a new session file cut from an entry), and `session_tree` from `navigateTree()`; these are distinct operations that never fire together, and OMP never re-emits `session_start` for them. The OMP adapter subscribes to `session_switch`, `session_branch`, and `session_before_branch`; `session_tree`/`session_before_tree` are shared because both hosts emit them. Pi tears the runtime down and emits `session_start` with a reason for new, resume, fork, and reload; the Pi adapter subscribes only to `session_before_fork` and `agent_settled`. Do not register both hosts' post-switch events, which would double-restore state.
-- Argument rewriting: OMP applies a returned `{ input }` replacement; Pi ignores the return value and requires mutating `event.input` in place. Neither host's Bash tool consumes `input.env`, so the adapter wraps the matching command in a subshell that sets `AGENT_ID_SESSION_ID` only when unset. Inherited values (including empty), inline assignments, and the parent shell are preserved.
+- Argument rewriting: OMP applies a returned `{ input }` replacement; Pi ignores the return value and requires mutating `event.input` in place. Neither host's Bash tool consumes `input.env`, so the adapter wraps the matching command in a subshell that sets `AGENT_ID_SESSION_ID` and the available absolute `AGENT_ID_SESSION_FILE` only when unset. Inherited values (including empty), inline assignments, and the parent shell are preserved.
 - Summaries: OMP resolves the `@tiny` role with `@smol` as fallback and completes through its bundled `@oh-my-pi/pi-ai`. Pi has no model roles and no settings surface for this extension, so it uses the current session model through `ctx.modelRegistry.complete()` with reasoning off; this keeps summaries on the user's selected provider and credentials. The additional cost on Pi is bounded: at most three completions per session, each with at most 2000 characters of request and reply context and 64 output tokens.
 
 All mutable runtime state (host adapter, active session id, summary queues) belongs to the extension instance created by the default export, never to module scope.
 
 After completed turns, the extension can derive up to three successful summaries. Each completion receives only the previous summary, latest request, and latest reply, caps output at 80 characters, and persists through `agent-id annotate`. Summary generation state is stored as a session entry and restored across resume, branch, and tree navigation. Missing model access does not prevent registration or lifecycle updates.
 
-Keep the CLI host-neutral: `AGENT_ID_SESSION_ID` is the integration point. Do not add `PI_*`, `OMP_*`, or other host-specific identity fallbacks to the Rust CLI; adapters translate host identity into that variable.
+Keep the CLI host-neutral: `AGENT_ID_SESSION_ID` and `AGENT_ID_SESSION_FILE` are the integration points. Do not add `PI_*`, `OMP_*`, or other host-specific identity fallbacks to the Rust CLI; adapters translate host identity into those variables.
 
 ### Registry and CLI specifications
 
@@ -137,7 +137,9 @@ bun run test:omp
 bun run test:pi
 ```
 
-Lifecycle hooks enqueue asynchronous CLI operations in event order. Each has a 20-second deadline including queue time, lookup, registration fallback and annotation. SQLite handles busy retries. A failed update warns and retains the current slug. A real shutdown clears the UI and awaits the queued stopped update. If the deadline expires, the last persisted state can remain stale. Test both adapters with a held writer using `cargo build --locked` followed by `PATH="$PWD/target/debug:$PATH" node --test tests/host-contention.test.ts`.
+Local lifecycle hooks enqueue asynchronous CLI operations in event order. Each has a 20-second deadline including queue time, lookup, registration fallback and annotation. SQLite handles busy retries. A failed update warns and retains the current slug. A real shutdown clears the UI and awaits the queued stopped update. If the deadline expires, the last persisted state can remain stale. Test both adapters with a held writer using `cargo build --locked` followed by `PATH="$PWD/target/debug:$PATH" node --test tests/host-contention.test.ts`.
+
+In HTTP mode, the no-network `presence probe` selects the backend, and lifecycle callbacks schedule background work rather than awaiting registry requests. `extensions/lib/presence.ts` handles registration retries, acquisition, 30-second renewals, and bounded close. Only completed session switches replace the lease; canceled pre-switch hooks do not. Pi reload closes the extension instance's lease and the new instance opens a replacement under the same durable address. Summaries use a separate assignment update.
 
 The suites require Bun 1.3.14+ and Node 24+. They use mocked host contexts; when changing adapter contracts, also smoke-test against the installed host loader (`pi --no-extensions -e "$PWD" -p ...` with an isolated `AGENT_ID_HOME` and `--session-dir`) and run the live checks described below.
 
@@ -160,9 +162,17 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment. HTTP fails before realm creation or registry access with `HTTP backend not implemented`.
+The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment.
 
 Empty or relative XDG base directories are ignored. Fallbacks use an absolute `HOME`. The private SQLite default is `registry.sqlite3` under the registry root.
+
+### HTTP registry and presence
+
+See [the v1 wire contract](docs/presence-v1.md) and [the deployment runbook](docs/presence-deployment.md). HTTP uses `[http].url`, `machine`, and `credential_file` or their respective `AGENT_ID_HTTP_URL`, `AGENT_ID_MACHINE`, and `AGENT_ID_HTTP_CREDENTIAL_FILE` overrides. Relative credential file paths in TOML resolve from the config directory. The backend never falls back to local data. The standalone `agent-id-server` listens only on loopback; for remote access use a protected transport to the same service. Machine names are stable configured keys, not network addresses.
+
+HTTP registration takes `--session-file PATH` and optionally `--harness-id ID`. HTTP lookup accepts an alias or `--machine NAME --session-file PATH`; bare session IDs are not fleet selectors. `current` uses the configured machine and `AGENT_ID_SESSION_FILE`. HTTP annotation supports summaries only; remote `prune` is unsupported. HTTP `discover` never uses caller-side runtime filtering. It lists live leases by default or also includes offline durable assignments with `--all`. `presence probe`, `generation`, `open`, `update`, and `close` are companion extension commands; use the versioned contract for their fencing and failure semantics.
+
+The presence database is a separate server-local SQLite store, not the local `agent_id_assignments` database. Assignment aliases are durable and exact addresses contain opaque paths. Lease heartbeats change neither assignment ordering nor summary timestamps. Lease updates carry the activation ID, generation and increasing snapshot sequence. Stale and expired leases are distinct; a superseded activation must not reopen on an ordinary state report.
 
 ### Shared SQLite file protocol v1
 

@@ -2,6 +2,7 @@
 name = "agent-id-cli"
 version = "0.7.0"
 edition = "2021"
+default-run = "agent-id"
 description = "Portable identity registry for coding-agent sessions"
 license = "MIT"
 repository = "https://github.com/DerekStride/agent-id"
@@ -10,17 +11,27 @@ repository = "https://github.com/DerekStride/agent-id"
 name = "agent-id"
 path = "src/main.rs"
 
+[[bin]]
+name = "agent-id-server"
+path = "src/bin/agent-id-server.rs"
+
 [dependencies]
 anyhow = "1.0"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-rusqlite = { version = "0.37", features = ["bundled"] }
+subtle = "2"
+# agent-tools unifies this with SQ and Agent Mail's 0.32.1; the standalone lock uses 0.37.
+rusqlite = { version = ">=0.32.1, <0.38", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 toml = "0.8"
 
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.0"
 tempfile = "3.0"
+tower = { version = "0.5", features = ["util"] }
