@@ -1,7 +1,12 @@
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{blocking::Client, Url};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{fs, io::Read, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use crate::{
     cli::{self, Commands, PresenceCommand},
@@ -10,6 +15,7 @@ use crate::{
 };
 
 const RESPONSE_LIMIT: usize = 1024 * 1024;
+const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 
 struct Remote {
     client: Client,
@@ -26,10 +32,22 @@ impl Remote {
             .context("HTTP backend requires http.url or AGENT_ID_HTTP_URL")?;
         let mut base = Url::parse(raw).context("invalid HTTP registry URL")?;
         ensure!(
-            base.scheme() == "https"
-                || (base.scheme() == "http" && base.host_str().map(is_loopback).unwrap_or(false)),
+            base.username().is_empty()
+                && base.password().is_none()
+                && base.query().is_none()
+                && base.fragment().is_none(),
+            "HTTP registry URL cannot contain credentials, a query, or a fragment"
+        );
+        let plaintext = base.scheme() == "http";
+        ensure!(
+            base.scheme() == "https" || (plaintext && base.host_str().is_some_and(is_loopback)),
             "HTTP registry requires HTTPS except for loopback"
         );
+        if plaintext && base.host_str() == Some("localhost") {
+            // Do not let DNS or a proxy turn a plaintext credential into a remote request.
+            base.set_host(Some("127.0.0.1"))
+                .map_err(|_| anyhow::anyhow!("invalid HTTP registry host"))?;
+        }
         if !base.path().ends_with('/') {
             let path = format!("{}/", base.path());
             base.set_path(&path);
@@ -49,15 +67,17 @@ impl Remote {
             .with_context(|| format!("read HTTP credential file {}", credential_file.display()))?;
         let token = token.trim_end_matches(['\r', '\n']);
         ensure!(
-            !token.is_empty() && !token.contains(['\r', '\n']),
+            !token.is_empty() && !token.chars().any(char::is_whitespace),
             "HTTP credential file must contain one bearer token"
         );
-        let client = Client::builder()
+        let mut client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("build HTTP client")?;
+            .timeout(REQUEST_BUDGET)
+            .redirect(reqwest::redirect::Policy::none());
+        if plaintext {
+            client = client.no_proxy();
+        }
+        let client = client.build().context("build HTTP client")?;
         // Keep token only in reqwest's sensitive header; never include it in errors or arguments.
         Ok(Self {
             client,
@@ -78,15 +98,25 @@ impl Remote {
         body: Option<serde_json::Value>,
     ) -> Result<T> {
         let url = self.url(path)?;
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        // Mutations are retried by callers that can preserve their intent and fencing.
+        let retryable = method == reqwest::Method::GET || path == "discover";
         for attempt in 0..=1 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("HTTP registry request deadline expired")?;
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
+                .timeout(remaining)
                 .bearer_auth(&self.token);
             if let Some(body) = &body {
                 request = request.json(body);
             }
-            let response = request.send().context("HTTP registry request failed")?;
+            let response = request
+                .send()
+                .map_err(reqwest::Error::without_url)
+                .context("HTTP registry request failed")?;
             let status = response.status();
             let retry_after = response
                 .headers()
@@ -105,35 +135,32 @@ impl Remote {
             if status.is_success() {
                 return serde_json::from_slice(&bytes).context("decode HTTP registry response");
             }
-            if attempt == 0
-                && (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    || status == reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+            let error = serde_json::from_slice::<p::ApiError>(&bytes).ok();
+            let retry_after =
+                retry_after.or(error.as_ref().and_then(|error| error.retry_after_seconds));
+            if retryable
+                && attempt == 0
+                && matches!(
+                    status,
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                )
             {
-                let server_delay = retry_after.or_else(|| {
-                    serde_json::from_slice::<p::ApiError>(&bytes)
-                        .ok()
-                        .and_then(|error| error.retry_after_seconds)
-                });
-                let delay = server_delay.map(Duration::from_secs).unwrap_or_else(|| {
+                let delay = retry_after.map(Duration::from_secs).unwrap_or_else(|| {
                     let jitter = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|duration| duration.subsec_millis() as u64 % 100)
                         .unwrap_or(0);
                     Duration::from_millis(100 + jitter)
                 });
-                std::thread::sleep(delay);
-                continue;
+                if delay <= Duration::from_secs(1)
+                    && delay < deadline.saturating_duration_since(Instant::now())
+                {
+                    std::thread::sleep(delay);
+                    continue;
+                }
             }
-            if let Ok(error) = serde_json::from_slice::<p::ApiError>(&bytes) {
-                bail!(
-                    "HTTP registry {}: {}",
-                    serde_json::to_value(error.error)?
-                        .as_str()
-                        .unwrap_or("internal"),
-                    error.message
-                );
-            }
-            bail!("HTTP registry returned status {status}");
+            return Err(response_error(status, error, retry_after));
         }
         unreachable!()
     }
@@ -147,6 +174,7 @@ impl Remote {
             .bearer_auth(&self.token)
             .json(body)
             .send()
+            .map_err(reqwest::Error::without_url)
             .context("HTTP registry request failed")?;
         if response.status().is_success() {
             return Ok(());
@@ -161,16 +189,9 @@ impl Remote {
             bytes.len() <= RESPONSE_LIMIT,
             "HTTP registry response exceeded size limit"
         );
-        if let Ok(error) = serde_json::from_slice::<p::ApiError>(&bytes) {
-            bail!(
-                "HTTP registry {}: {}",
-                serde_json::to_value(error.error)?
-                    .as_str()
-                    .unwrap_or("internal"),
-                error.message
-            );
-        }
-        bail!("HTTP registry returned status {status}")
+        let error = serde_json::from_slice::<p::ApiError>(&bytes).ok();
+        let retry_after = error.as_ref().and_then(|error| error.retry_after_seconds);
+        Err(response_error(status, error, retry_after))
     }
     fn send<B: Serialize, T: DeserializeOwned>(
         &self,
@@ -187,8 +208,32 @@ impl Remote {
         }
     }
 }
+fn response_error(
+    status: reqwest::StatusCode,
+    error: Option<p::ApiError>,
+    retry_after: Option<u64>,
+) -> anyhow::Error {
+    let suffix = retry_after
+        .map(|seconds| format!(" [retry_after_seconds={seconds}]"))
+        .unwrap_or_default();
+    if let Some(error) = error {
+        let code = serde_json::to_value(error.error).unwrap_or_default();
+        anyhow::anyhow!(
+            "HTTP registry {}: {}{suffix}",
+            code.as_str().unwrap_or("internal"),
+            error.message
+        )
+    } else {
+        anyhow::anyhow!("HTTP registry returned status {status}{suffix}")
+    }
+}
+
 fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host == "127.0.0.1" || host == "::1"
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 fn output<T: Serialize>(value: &T, json: bool) -> Result<()> {
     if json {

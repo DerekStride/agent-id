@@ -125,6 +125,45 @@ fn http_register_uses_configured_token_and_structured_response() {
 }
 
 #[test]
+fn http_retry_after_cannot_extend_the_cli_deadline() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut headers = Vec::new();
+        let mut byte = [0; 1];
+        while !headers.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            headers.push(byte[0]);
+        }
+        let body = r#"{"error":"unavailable","message":"busy"}"#;
+        write!(stream, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let root = TempDir::new().unwrap();
+    let token = root.path().join("credential");
+    std::fs::write(&token, "mock-secret\n").unwrap();
+    assert_cmd::Command::from_std(default_command(&root))
+        .env("AGENT_ID_HTTP_URL", format!("http://{address}"))
+        .env("AGENT_ID_MACHINE", "laptop-a")
+        .env("AGENT_ID_HTTP_CREDENTIAL_FILE", &token)
+        .args(["--backend", "http", "lookup", "alias"])
+        .timeout(Duration::from_secs(3))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "HTTP registry unavailable: busy [retry_after_seconds=86400]",
+        ));
+    server.join().unwrap();
+}
+
+#[test]
 fn selection_is_explicit_and_isolated() {
     let root = TempDir::new().unwrap();
     let failed = default_command(&root)
