@@ -3,6 +3,7 @@ pub mod cli;
 mod config;
 pub mod herdr;
 pub mod names;
+pub mod presence;
 pub mod prime;
 pub mod registry;
 pub mod rex;
