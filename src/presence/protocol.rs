@@ -117,6 +117,8 @@ pub struct OpenPresenceResponse {
 pub struct UpdatePresenceRequest {
     /// Server-issued opaque lease identifier; used to fence stale writes.
     pub lease_id: String,
+    /// Publisher instance that acquired this lease.
+    pub activation_id: String,
     pub generation: u64,
     /// Full current snapshot; never apply as a historical transition.
     pub activity: ActivityStateValue,
@@ -129,6 +131,7 @@ pub struct UpdatePresenceRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClosePresenceRequest {
     pub lease_id: String,
+    pub activation_id: String,
     pub generation: u64,
 }
 
@@ -174,6 +177,8 @@ pub struct DiscoveredAgent {
     pub activity: Option<ActivityStateValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<RuntimeLocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
