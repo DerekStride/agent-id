@@ -410,6 +410,10 @@ pub(crate) fn run(command: Commands, config: &config::Resolved) -> Result<()> {
         }
         Commands::Annotate(args) => {
             ensure!(
+                args.explicit_session().is_none(),
+                "HTTP annotate does not accept session IDs; use --session-file"
+            );
+            ensure!(
                 args.state.is_none()
                     && !args.clear_state
                     && args.cwd.is_none()

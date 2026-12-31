@@ -66,8 +66,10 @@ pub struct LookupResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SummaryUpdate {
     pub address: Address,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub summary: Option<String>,
 }
 

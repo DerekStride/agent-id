@@ -60,6 +60,8 @@ agent-id discover --all --json
 agent-id lookup AGENT_SLUG --json
 ```
 
+The CLI rejects HTTP responses larger than 1 MiB rather than returning partial discovery. For a large registry, narrow discovery with `--limit`, `--recent`, or `--realm`.
+
 ## Acceptance check
 
 1. Start a Pi or OMP session on each machine. From both hosts, including from inside a multiplexer, confirm that `discover --json` has both canonical addresses. Wait through a lease renewal while one is idle; it should remain live.

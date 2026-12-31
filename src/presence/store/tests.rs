@@ -105,6 +105,33 @@ fn register_is_idempotent_and_alias_lookup_is_offline_safe() {
 }
 
 #[test]
+fn longest_registration_components_still_produce_lookup_aliases() {
+    let f = Fixture::new();
+    let assignment = f
+        .store
+        .register(
+            &RegisterRequest {
+                session_file: "/sessions/long-alias.json".into(),
+                harness_id: None,
+                realm: Some("a".repeat(128)),
+                family: Some("b".repeat(128)),
+            },
+            "laptop-a",
+        )
+        .unwrap();
+    for alias in [assignment.name, assignment.slug] {
+        assert_eq!(
+            f.store
+                .lookup(&LookupSelector::Alias { alias })
+                .unwrap()
+                .assignment
+                .address,
+            assignment.address
+        );
+    }
+}
+
+#[test]
 fn equal_session_paths_on_distinct_machines_get_distinct_identities() {
     let f = Fixture::new();
     let left = f.address("laptop-a", "/sessions/same.json");
@@ -201,6 +228,7 @@ fn expired_and_closed_leases_remain_generation_tombstones() {
             },
         )
         .unwrap();
+    *f.now.lock().unwrap() -= TimeDelta::seconds(1);
     assert_eq!(f.store.generation(&address).unwrap().generation, 2);
     assert!(f.store.generation(&address).unwrap().presence.is_none());
     assert!(matches!(
@@ -221,6 +249,39 @@ fn expired_and_closed_leases_remain_generation_tombstones() {
             .len(),
         0
     );
+}
+
+#[test]
+fn open_replay_survives_restart_without_renewing_the_lease() {
+    let f = Fixture::new();
+    let address = f.address("laptop-a", "/sessions/s.json");
+    let request = f.open(address, "attempt", 0);
+    let opened = f.store.open_presence(&request).unwrap();
+    *f.now.lock().unwrap() += TimeDelta::seconds(1);
+    let clock = f.now.clone();
+    let reopened =
+        PresenceStore::with_clock(&f.store.path, move || *clock.lock().unwrap()).unwrap();
+    let mut put = UpdatePresenceRequest {
+        lease_id: opened.lease_id.clone(),
+        activation_id: opened.activation_id.clone(),
+        generation: opened.generation,
+        sequence: u64::MAX,
+        activity: ActivityStateValue::Idle,
+        observed_at: None,
+        location: None,
+    };
+    assert!(matches!(
+        reopened.update_presence("laptop-a", &put),
+        Err(StoreError::InvalidRequest)
+    ));
+    assert_eq!(reopened.open_presence(&request).unwrap(), opened);
+    put.sequence = 1;
+    let renewed = reopened.update_presence("laptop-a", &put).unwrap();
+    *f.now.lock().unwrap() += TimeDelta::seconds(1);
+    let replay = reopened.open_presence(&request).unwrap();
+    assert_eq!(replay.lease_id, opened.lease_id);
+    assert_eq!(replay.expires_at, renewed.expires_at);
+    assert!(replay.expires_at > opened.expires_at);
 }
 
 #[test]

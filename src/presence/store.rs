@@ -23,6 +23,8 @@ use super::protocol::{
 const APPLICATION_ID: i32 = 0x4149_4450; // AIDP
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ALIAS_BYTES: usize = 512;
+const MAX_LEASE_NUMBER: u64 = i64::MAX as u64;
 
 fn sqlite_flags(create: bool) -> rusqlite::OpenFlags {
     let mut flags =
@@ -177,6 +179,9 @@ impl PresenceStore {
                 let realm = request.realm.as_deref().unwrap_or("earth");
                 let name = format!("{first} {family} of {realm}");
                 let slug = make_slug(first, family, realm);
+                if name.len() > MAX_ALIAS_BYTES || slug.len() > MAX_ALIAS_BYTES {
+                    return Err(StoreError::InvalidRequest.into());
+                }
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO presence_assignments
                      (machine, session_file, name, slug, realm, harness_id, created_at, updated_at, summary, summary_updated_at)
@@ -197,7 +202,7 @@ impl PresenceStore {
     }
 
     pub fn lookup(&self, selector: &LookupSelector) -> Result<LookupResponse> {
-        if matches!(selector, LookupSelector::Alias { alias } if alias.is_empty() || alias.len() > 256)
+        if matches!(selector, LookupSelector::Alias { alias } if alias.is_empty() || alias.len() > MAX_ALIAS_BYTES)
         {
             return Err(StoreError::InvalidRequest);
         }
@@ -234,11 +239,9 @@ impl PresenceStore {
     }
 
     pub fn update_summary(&self, machine: &str, update: &SummaryUpdate) -> Result<Assignment> {
-        if update
-            .summary
-            .as_ref()
-            .is_some_and(|summary| summary.chars().count() > 240)
-        {
+        if update.summary.as_ref().is_some_and(|summary| {
+            summary.chars().count() > 240 || summary.chars().any(char::is_control)
+        }) {
             return Err(StoreError::InvalidRequest);
         }
         self.write(|tx| {
@@ -293,6 +296,9 @@ impl PresenceStore {
         validate_identifier(&request.activation_id)?;
         validate_identifier(&request.client_attempt_id)?;
         validate_location(request.location.as_ref())?;
+        if request.expected_generation > MAX_LEASE_NUMBER {
+            return Err(StoreError::InvalidRequest);
+        }
         self.write(|tx| {
             let now = (self.clock)();
             if assignment_by_address(tx, &request.address)?.is_none() {
@@ -304,6 +310,9 @@ impl PresenceStore {
                 params![request.address.machine, request.address.session_file, request.client_attempt_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?)),
             ).optional()? {
+                if activation_id != request.activation_id || generation.checked_sub(1) != Some(request.expected_generation) {
+                    return Err(StoreError::InvalidRequest.into());
+                }
                 let current: Option<(String, String, String, Option<String>)> = tx.query_row(
                     "SELECT lease_id, activation_id, expires_at, closed_at FROM presence_generations WHERE machine=?1 AND session_file=?2 AND generation=?3",
                     params![request.address.machine, request.address.session_file, generation], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -320,7 +329,9 @@ impl PresenceStore {
                 params![request.address.machine, request.address.session_file], |row| row.get(0),
             ).optional()?.unwrap_or(0);
             if current_generation != request.expected_generation { return Err(StoreError::StaleLease.into()); }
-            let generation = current_generation.checked_add(1).ok_or(StoreError::Conflict)?;
+            let generation = current_generation.checked_add(1)
+                .filter(|generation| *generation <= MAX_LEASE_NUMBER)
+                .ok_or(StoreError::Conflict)?;
             let lease_id = new_lease_id(&request.address, generation, now);
             let expires_at = now + TimeDelta::seconds(super::protocol::DEFAULT_LEASE_SECONDS as i64);
             let activity = serde_json::to_string(&request.activity)?;
@@ -350,6 +361,11 @@ impl PresenceStore {
         validate_identifier(&request.lease_id)?;
         validate_identifier(&request.activation_id)?;
         validate_location(request.location.as_ref())?;
+        if !(1..=MAX_LEASE_NUMBER).contains(&request.sequence)
+            || !(1..=MAX_LEASE_NUMBER).contains(&request.generation)
+        {
+            return Err(StoreError::InvalidRequest);
+        }
         self.write(|tx| {
             let now = (self.clock)();
             let row = current_lease(tx, &request.lease_id, request.generation)?.ok_or(StoreError::StaleLease)?;
@@ -357,7 +373,6 @@ impl PresenceStore {
             if row.activation_id != request.activation_id { return Err(StoreError::StaleLease.into()); }
             if row.closed_at.is_some() { return Err(StoreError::StaleLease.into()); }
             if parse_stamp(&row.expires_at)? <= now { return Err(StoreError::ExpiredLease.into()); }
-            if request.sequence == 0 { return Err(StoreError::InvalidRequest.into()); }
             let last_sequence: u64 = tx.query_row("SELECT last_sequence FROM presence_generations WHERE machine=?1 AND session_file=?2 AND generation=?3",
                 params![row.address.machine, row.address.session_file, request.generation], |row| row.get(0))?;
             if request.sequence <= last_sequence {
@@ -377,6 +392,9 @@ impl PresenceStore {
     pub fn close_presence(&self, machine: &str, request: &ClosePresenceRequest) -> Result<()> {
         validate_identifier(&request.lease_id)?;
         validate_identifier(&request.activation_id)?;
+        if !(1..=MAX_LEASE_NUMBER).contains(&request.generation) {
+            return Err(StoreError::InvalidRequest);
+        }
         self.write(|tx| {
             let now = (self.clock)();
             let row = current_lease(tx, &request.lease_id, request.generation)?.ok_or(StoreError::StaleLease)?;
@@ -595,19 +613,28 @@ fn presence_for(
     address: &Address,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Presence>> {
-    let row = tx.query_row("SELECT lease_id, generation, activation_id, expires_at, activity, activity_updated_at, location
+    let row = tx.query_row("SELECT lease_id, generation, activation_id, expires_at, activity, activity_updated_at, location, closed_at
         FROM presence_generations WHERE machine=?1 AND session_file=?2", params![address.machine, address.session_file], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?))
+                row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?))
         }).optional()?;
     row.map(
-        |(lease_id, generation, activation_id, expiry, activity, activity_updated_at, location)| {
+        |(
+            lease_id,
+            generation,
+            activation_id,
+            expiry,
+            activity,
+            activity_updated_at,
+            location,
+            closed_at,
+        )| {
             let expires_at = parse_stamp(&expiry)?;
             Ok(Presence {
                 lease_id,
                 generation,
                 activation_id,
-                liveness: if expires_at > now {
+                liveness: if closed_at.is_none() && expires_at > now {
                     Liveness::Live
                 } else {
                     Liveness::Offline
@@ -628,6 +655,7 @@ fn validate_register(request: &super::protocol::RegisterRequest, machine: &str) 
     if machine.trim().is_empty()
         || machine.len() > 128
         || request.session_file.len() > 4096
+        || request.session_file.chars().any(char::is_control)
         || !is_absolute_session_file(&request.session_file)
     {
         return Err(StoreError::InvalidRequest);
@@ -664,8 +692,11 @@ fn validate_register(request: &super::protocol::RegisterRequest, machine: &str) 
 }
 
 fn is_absolute_session_file(value: &str) -> bool {
-    Path::new(value).is_absolute()
-        || value.starts_with("\\\\")
+    value.starts_with('/')
+        || value.strip_prefix("\\\\").is_some_and(|unc| {
+            let mut components = unc.split(['\\', '/']);
+            (0..3).all(|_| components.next().is_some_and(|part| !part.is_empty()))
+        })
         || (value.as_bytes().get(1) == Some(&b':')
             && value
                 .as_bytes()
@@ -689,11 +720,10 @@ fn validate_location(location: Option<&RuntimeLocation>) -> Result<()> {
         location
             .cwd
             .as_ref()
-            .is_some_and(|value| value.len() > 4096)
-            || location
-                .verified_locator
-                .as_ref()
-                .is_some_and(|value| value.is_empty() || value.len() > 512)
+            .is_some_and(|value| value.len() > 4096 || value.chars().any(char::is_control))
+            || location.verified_locator.as_ref().is_some_and(|value| {
+                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+            })
     }) {
         return Err(StoreError::InvalidRequest);
     }

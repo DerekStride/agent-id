@@ -128,6 +128,59 @@ async fn authenticates_before_parsing_and_limits_mutations_to_the_owner() {
 }
 
 #[tokio::test]
+async fn only_explicit_null_clears_a_summary() {
+    let (_dir, app) = fixture();
+    let (_, assignment) = call(
+        &app,
+        Method::POST,
+        "/assignments",
+        Some(HEARTH),
+        json!({"session_file": SESSION}),
+    )
+    .await;
+    let address = &assignment["address"];
+    let (status, updated) = call(
+        &app,
+        Method::PATCH,
+        "/assignments",
+        Some(HEARTH),
+        json!({"address": address, "summary": "reviewing"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = call(
+        &app,
+        Method::PATCH,
+        "/assignments",
+        Some(HEARTH),
+        json!({"address": address}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"], "invalid_request");
+    let (status, lookup) = call(
+        &app,
+        Method::GET,
+        &format!("/lookup?alias={}", updated["slug"].as_str().unwrap()),
+        Some(HEARTH),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lookup["assignment"]["summary"]["text"], "reviewing");
+    let (status, cleared) = call(
+        &app,
+        Method::PATCH,
+        "/assignments",
+        Some(HEARTH),
+        json!({"address": address, "summary": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared["summary"].is_null());
+}
+
+#[tokio::test]
 async fn lease_fields_in_fleet_reads_do_not_grant_write_permission() {
     let (_dir, app) = fixture();
     let (_, assignment) = call(
