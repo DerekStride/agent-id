@@ -9,12 +9,31 @@ struct Config {
     backend: Option<Backend>,
     #[serde(default)]
     sqlite: Sqlite,
+    #[serde(default)]
+    http: Http,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sqlite {
     path: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Http {
+    url: Option<String>,
+    machine: Option<String>,
+    credential_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Resolved {
+    pub backend: Backend,
+    pub sqlite_path: Option<PathBuf>,
+    pub http_url: Option<String>,
+    pub http_machine: Option<String>,
+    pub http_credential_file: Option<PathBuf>,
 }
 
 pub(crate) fn absolute_env(key: &str) -> Option<PathBuf> {
@@ -30,10 +49,7 @@ pub(crate) fn directory() -> Option<PathBuf> {
 }
 
 // Clap has already resolved flags over environment variables.
-pub fn resolve(
-    backend: Option<Backend>,
-    path: Option<PathBuf>,
-) -> Result<(Backend, Option<PathBuf>)> {
+pub fn resolve(backend: Option<Backend>, path: Option<PathBuf>) -> Result<Resolved> {
     let mut config = Config::default();
     if let Some(dir) = directory() {
         let file = dir.join("config.toml");
@@ -54,8 +70,24 @@ pub fn resolve(
             Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
         }
     }
-    Ok((
-        backend.or(config.backend).unwrap_or_default(),
-        path.or(config.sqlite.path),
-    ))
+    let http_url = env::var("AGENT_ID_HTTP_URL").ok().or(config.http.url);
+    let http_machine = env::var("AGENT_ID_MACHINE").ok().or(config.http.machine);
+    let http_credential_file = if let Some(path) = env::var_os("AGENT_ID_HTTP_CREDENTIAL_FILE") {
+        Some(PathBuf::from(path))
+    } else {
+        config.http.credential_file.map(|p| {
+            if p.is_absolute() {
+                p
+            } else {
+                directory().unwrap_or_default().join(p)
+            }
+        })
+    };
+    Ok(Resolved {
+        backend: backend.or(config.backend).unwrap_or_default(),
+        sqlite_path: path.or(config.sqlite.path),
+        http_url,
+        http_machine,
+        http_credential_file,
+    })
 }

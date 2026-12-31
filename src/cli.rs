@@ -2,7 +2,7 @@ use crate::activity::ActivityStateValue;
 
 use clap::{Args, Command, CommandFactory, Parser, Subcommand};
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     #[default]
@@ -43,6 +43,8 @@ pub enum Commands {
     Discover(DiscoverArgs),
     /// Remove identity assignments older than a cutoff
     Prune(PruneArgs),
+    /// Manage remote presence leases and inspect HTTP backend configuration
+    Presence(PresenceArgs),
     /// Output the agent-facing identity workflow manual
     Prime(PrimeArgs),
 }
@@ -56,6 +58,13 @@ pub struct CurrentArgs {
 
 #[derive(Debug, Args)]
 pub struct RegisterArgs {
+    /// Exact absolute harness session-file string for HTTP registry
+    #[arg(long, value_name = "PATH")]
+    pub session_file: Option<String>,
+
+    /// Actual harness session ID (metadata only for HTTP registry)
+    #[arg(long, value_name = "ID")]
+    pub harness_id: Option<String>,
     /// Harness session ID; falls back to AGENT_ID_SESSION_ID
     #[arg(value_name = "SESSION_ID", conflicts_with = "session_id")]
     pub session: Option<String>,
@@ -85,8 +94,15 @@ impl RegisterArgs {
 
 #[derive(Debug, Args)]
 pub struct LookupArgs {
-    /// Session ID, canonical name, or slug; falls back to AGENT_ID_SESSION_ID
-    #[arg(value_name = "IDENTIFIER", conflicts_with = "session_id")]
+    /// Exact absolute session-file string (requires --machine)
+    #[arg(long, value_name = "PATH")]
+    pub session_file: Option<String>,
+
+    /// Stable machine name used with --session-file
+    #[arg(long, value_name = "NAME")]
+    pub machine: Option<String>,
+    /// Canonical name or slug (session IDs are not remote selectors)
+    #[arg(value_name = "ALIAS", conflicts_with = "session_id")]
     pub input: Option<String>,
 
     /// Explicit session ID
@@ -121,6 +137,10 @@ pub struct AnnotateArgs {
     /// Remove the current-work summary
     #[arg(long, conflicts_with = "summary")]
     pub clear_summary: bool,
+
+    /// Exact absolute harness session-file string for HTTP registry
+    #[arg(long, value_name = "PATH")]
+    pub session_file: Option<String>,
 
     /// Set the OMP lifecycle state signal
     #[arg(long, value_name = "VALUE", conflicts_with = "clear_state")]
@@ -186,6 +206,86 @@ pub struct DiscoverArgs {
     /// Print the complete assignments as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PresenceArgs {
+    #[command(subcommand)]
+    pub command: PresenceCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PresenceCommand {
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    Generation {
+        #[arg(long, value_name = "PATH")]
+        session_file: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Open {
+        #[arg(long, value_name = "PATH")]
+        session_file: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        activation_id: String,
+        #[arg(long)]
+        attempt_id: String,
+        #[arg(long)]
+        activity: ActivityStateValue,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        locator: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Update {
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long)]
+        activation_id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        activity: ActivityStateValue,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        locator: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Renew {
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long)]
+        activation_id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        sequence: u64,
+        #[arg(long)]
+        activity: ActivityStateValue,
+        #[arg(long)]
+        json: bool,
+    },
+    Close {
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long)]
+        activation_id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
