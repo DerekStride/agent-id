@@ -49,12 +49,21 @@ mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple }));
 let root: string;
 let savedPath: string | undefined;
 let savedRexBlock: string | undefined;
+let savedHttpMode: string | undefined;
+let savedNoProbe: string | undefined;
+let savedRegisterFail: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "agent-id-omp-"));
   mkdirSync(path.join(root, "registry"));
   savedPath = process.env.PATH;
   savedRexBlock = process.env.REX_BLOCK;
+  savedHttpMode = process.env.AGENT_ID_TEST_HTTP;
+  savedNoProbe = process.env.AGENT_ID_TEST_NO_PROBE;
+  savedRegisterFail = process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  delete process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  delete process.env.AGENT_ID_TEST_NO_PROBE;
+  delete process.env.AGENT_ID_TEST_HTTP;
   delete process.env.REX_BLOCK;
   process.env.PATH = `${root}:/usr/bin:/bin`;
   process.env.AGENT_ID_TEST_LOG = path.join(root, "calls.log");
@@ -64,10 +73,27 @@ beforeEach(() => {
     `#!/bin/sh
 printf '%s\\n' "$*" >> "$AGENT_ID_TEST_LOG"
 json() { printf '{"session_id":"%s","name":"Test Agent of Realm","slug":"test-agent-realm","first_name":"Test","family_name":"Agent","realm":"Realm"}\\n' "$1"; }
+remote_json() { printf '{"address":{"machine":"test-machine","session_file":"%s"},"name":"Test Agent of Realm","slug":"test-agent-realm","realm":"Realm","harness_id":"%s"}\\n' "$1" "$2"; }
 case "$1" in
+  presence)
+    case "$2" in
+      probe)
+        [ "\${AGENT_ID_TEST_NO_PROBE:-0}" != 1 ] || exit 2
+        [ "\${AGENT_ID_TEST_HTTP:-0}" = 1 ] && printf '{"http":true}\\n' || printf '{"http":false}\\n' ;;
+      generation) printf '{"generation":0,"presence":null}\\n' ;;
+      open) printf '{"lease_id":"test-lease","generation":1,"activation_id":"%s"}\\n' "$8" ;;
+      update|renew) printf '{"lease_id":"test-lease","generation":1,"activation_id":"%s"}\\n' "$6" ;;
+      close) printf '{"closed":true}\\n' ;;
+      *) exit 2 ;;
+    esac ;;
   lookup) [ -f "$AGENT_ID_TEST_REGISTRY/$3" ] || exit 1; json "$3" ;;
-  register) : > "$AGENT_ID_TEST_REGISTRY/$3"; json "$3" ;;
-  annotate) [ "$3" != unavailable ] || exit 1; json "$3" ;;
+  register)
+    if [ "$2" = --session-file ]; then
+      if [ "\${AGENT_ID_TEST_REGISTER_FAIL:-0}" = 1 ]; then printf '%s\\n' 'HTTP registry unauthorized: bad credentials' >&2; exit 1; fi
+      remote_json "$3" "$5"
+    else : > "$AGENT_ID_TEST_REGISTRY/$3"; json "$3"; fi ;;
+  annotate)
+    if [ "$2" = --session-file ]; then remote_json "$3" "$AGENT_ID_SESSION_ID"; else [ "$3" != unavailable ] || exit 1; json "$3"; fi ;;
   current) printf '%s\\n' "\${AGENT_ID_SESSION_ID-unset}" ;;
   *) exit 2 ;;
 esac
@@ -86,6 +112,12 @@ afterEach(() => {
   process.env.PATH = savedPath;
   if (savedRexBlock === undefined) delete process.env.REX_BLOCK;
   else process.env.REX_BLOCK = savedRexBlock;
+  if (savedHttpMode === undefined) delete process.env.AGENT_ID_TEST_HTTP;
+  else process.env.AGENT_ID_TEST_HTTP = savedHttpMode;
+  if (savedNoProbe === undefined) delete process.env.AGENT_ID_TEST_NO_PROBE;
+  else process.env.AGENT_ID_TEST_NO_PROBE = savedNoProbe;
+  if (savedRegisterFail === undefined) delete process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  else process.env.AGENT_ID_TEST_REGISTER_FAIL = savedRegisterFail;
   delete process.env.AGENT_ID_TEST_LOG;
   delete process.env.AGENT_ID_TEST_REGISTRY;
   rmSync(root, { recursive: true, force: true });
@@ -93,10 +125,22 @@ afterEach(() => {
 
 function calls(): string[] {
   try {
-    return readFileSync(path.join(root, "calls.log"), "utf8").trim().split("\n");
+    return readFileSync(path.join(root, "calls.log"), "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line !== "presence probe --json");
   } catch {
     return [];
   }
+}
+
+async function waitForCall(predicate: (line: string) => boolean): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const found = calls().find(predicate);
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for agent-id call; got: ${calls().join(" | ")}`);
 }
 
 function states(): string[] {
@@ -286,6 +330,92 @@ describe("OMP lifecycle", () => {
       "register --session-id three --json",
     ]);
     expect(states()).toEqual(["idle", "idle", "idle", "idle"]);
+  });
+
+  test("publishes and closes an HTTP lease using the host session file", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = ompContext("http-omp");
+    await h.emit("session_start", {}, context);
+    const open = await waitForCall((line) => line.startsWith("presence open "));
+    expect(calls()).toContain(
+      "register --session-file /tmp/sessions/http-omp.jsonl --harness-id http-omp --json",
+    );
+    expect(open).toContain("--session-file /tmp/sessions/http-omp.jsonl");
+    expect(open).toContain("--activity idle");
+    expect(open).toContain("--cwd /tmp/work");
+    await h.emit("agent_start", {}, context);
+    const update = await waitForCall((line) => line.startsWith("presence update "));
+    expect(update).toContain("--activity working");
+    expect(update).toContain("--sequence 1");
+    await h.emit("session_shutdown", {}, context);
+    expect(calls().at(-1)).toContain("presence close --lease-id test-lease");
+  });
+
+  test("closes the old HTTP lease before OMP opens a switched session", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    await h.emit("session_start", {}, ompContext("http-old"));
+    await waitForCall((line) => line.startsWith("presence open "));
+    await h.emit("session_switch", { reason: "resume" }, ompContext("http-new"));
+    await waitForCall(
+      (line) => line.startsWith("presence open ") && line.includes("/tmp/sessions/http-new.jsonl"),
+    );
+    const entries = calls();
+    const close = entries.findIndex((line) => line.startsWith("presence close "));
+    const newOpen = entries.findIndex((line) => line.startsWith("presence open ") && line.includes("http-new"));
+    expect(close).toBeGreaterThanOrEqual(0);
+    expect(newOpen).toBeGreaterThan(close);
+  });
+
+  test("annotates remote summaries separately from live presence", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = ompContext("http-summary");
+    await h.emit("session_start", {}, context);
+    await waitForCall((line) => line.startsWith("presence open "));
+    await h.emit("agent_end", agentEnd(1), context);
+    const annotation = await waitForCall((line) => line.startsWith("annotate --session-file "));
+    expect(annotation).toContain("--summary Wiring host adapters");
+    expect(calls().filter((line) => line.startsWith("presence ")).every((line) => !line.includes("--summary"))).toBe(true);
+    await h.emit("session_shutdown", {}, context);
+  });
+
+  test("does not publish HTTP presence before an absolute session file exists", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = ompContext("http-no-file", {
+      sessionManager: {
+        getSessionId: () => "http-no-file",
+        getSessionFile: () => undefined,
+        getBranch: () => [],
+      },
+    });
+    await h.emit("session_start", {}, context);
+    expect(calls().some((line) => line.startsWith("register "))).toBe(false);
+    expect(calls().some((line) => line.startsWith("presence "))).toBe(false);
+  });
+
+  test("does not fall back locally after HTTP is selected and registration fails", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    process.env.AGENT_ID_TEST_REGISTER_FAIL = "1";
+    const h = harness();
+    await h.emit("session_start", {}, ompContext("remote-failure"));
+    expect(calls()).toContain(
+      "register --session-file /tmp/sessions/remote-failure.jsonl --harness-id remote-failure --json",
+    );
+    expect(calls().some((line) => line.startsWith("lookup --session-id"))).toBe(false);
+    expect(calls().some((line) => line.startsWith("register --session-id"))).toBe(false);
+    expect(calls().some((line) => line.startsWith("presence open "))).toBe(false);
+  });
+
+  test("falls back to local identity lifecycle when an older CLI lacks probe", async () => {
+    process.env.AGENT_ID_TEST_NO_PROBE = "1";
+    const h = harness();
+    await h.emit("session_start", {}, ompContext("old-cli"));
+    expect(calls()).toContain("register --session-id old-cli --json");
+    expect(calls().some((line) => line.startsWith("presence open "))).toBe(false);
+    expect(states()).toEqual(["idle"]);
   });
 
   test("keeps runtime state per extension instance", async () => {

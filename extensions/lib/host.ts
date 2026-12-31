@@ -1,6 +1,8 @@
 // Host adapters: keep OMP-only and Pi-only APIs confined to this module so the
 // shared extension in ../agent-id.ts only sees one contract.
 
+import path from "node:path";
+
 export type SummaryModel = { provider: string; id: string; baseUrl?: string };
 
 type SessionEntryLike = {
@@ -98,6 +100,8 @@ export type CompletionRequest = {
 
 export type HostAdapter = {
   kind: "omp" | "pi";
+  /** Return the host's actual absolute session file when one is available. */
+  sessionFile(context: SessionContext): string | undefined;
   /** Register host-only lifecycle events. */
   subscribe(
     api: ExtensionAPI,
@@ -211,6 +215,16 @@ export function createHostAdapter(context: SessionContext): HostAdapter {
   if (isOmpContext(context)) {
     return {
       kind: "omp",
+      sessionFile(ctx) {
+        try {
+          const file = ctx.sessionManager.getSessionFile?.();
+          return typeof file === "string" && (path.posix.isAbsolute(file) || path.win32.isAbsolute(file))
+            ? file
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      },
       subscribe(api, hooks) {
         // OMP emits session_switch for new/resume/fork and session_branch for
         // branching; it does not re-emit session_start for those.
@@ -274,6 +288,16 @@ export function createHostAdapter(context: SessionContext): HostAdapter {
 
   return {
     kind: "pi",
+    sessionFile(ctx) {
+      try {
+        const file = ctx.sessionManager.getSessionFile?.();
+        return typeof file === "string" && (path.posix.isAbsolute(file) || path.win32.isAbsolute(file))
+          ? file
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     subscribe(api, hooks) {
       // Pi tears down the runtime and re-emits session_start for new, resume,
       // fork, and reload, so no post-switch subscription is needed.

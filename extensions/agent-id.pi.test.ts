@@ -43,12 +43,21 @@ const PI_EVENTS = new Set([
 let root: string;
 let savedPath: string | undefined;
 let savedRexBlock: string | undefined;
+let savedHttpMode: string | undefined;
+let savedNoProbe: string | undefined;
+let savedRegisterFail: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "agent-id-pi-"));
   mkdirSync(path.join(root, "registry"));
   savedPath = process.env.PATH;
   savedRexBlock = process.env.REX_BLOCK;
+  savedHttpMode = process.env.AGENT_ID_TEST_HTTP;
+  savedNoProbe = process.env.AGENT_ID_TEST_NO_PROBE;
+  savedRegisterFail = process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  delete process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  delete process.env.AGENT_ID_TEST_NO_PROBE;
+  delete process.env.AGENT_ID_TEST_HTTP;
   delete process.env.REX_BLOCK;
   process.env.PATH = `${root}:/usr/bin:/bin`;
   process.env.AGENT_ID_TEST_LOG = path.join(root, "calls.log");
@@ -58,10 +67,27 @@ beforeEach(() => {
     `#!/bin/sh
 printf '%s\\n' "$*" >> "$AGENT_ID_TEST_LOG"
 json() { printf '{"session_id":"%s","name":"Test Agent of Realm","slug":"test-agent-realm","first_name":"Test","family_name":"Agent","realm":"Realm"}\\n' "$1"; }
+remote_json() { printf '{"address":{"machine":"test-machine","session_file":"%s"},"name":"Test Agent of Realm","slug":"test-agent-realm","realm":"Realm","harness_id":"%s"}\\n' "$1" "$2"; }
 case "$1" in
+  presence)
+    case "$2" in
+      probe)
+        [ "\${AGENT_ID_TEST_NO_PROBE:-0}" != 1 ] || exit 2
+        [ "\${AGENT_ID_TEST_HTTP:-0}" = 1 ] && printf '{"http":true}\\n' || printf '{"http":false}\\n' ;;
+      generation) printf '{"generation":0,"presence":null}\\n' ;;
+      open) printf '{"lease_id":"test-lease","generation":1,"activation_id":"%s"}\\n' "$8" ;;
+      update|renew) printf '{"lease_id":"test-lease","generation":1,"activation_id":"%s"}\\n' "$6" ;;
+      close) printf '{"closed":true}\\n' ;;
+      *) exit 2 ;;
+    esac ;;
   lookup) [ -f "$AGENT_ID_TEST_REGISTRY/$3" ] || exit 1; json "$3" ;;
-  register) : > "$AGENT_ID_TEST_REGISTRY/$3"; json "$3" ;;
-  annotate) [ "$3" != unavailable ] || exit 1; json "$3" ;;
+  register)
+    if [ "$2" = --session-file ]; then
+      if [ "\${AGENT_ID_TEST_REGISTER_FAIL:-0}" = 1 ]; then printf '%s\\n' 'HTTP registry unauthorized: bad credentials' >&2; exit 1; fi
+      remote_json "$3" "$5"
+    else : > "$AGENT_ID_TEST_REGISTRY/$3"; json "$3"; fi ;;
+  annotate)
+    if [ "$2" = --session-file ]; then remote_json "$3" "$AGENT_ID_SESSION_ID"; else [ "$3" != unavailable ] || exit 1; json "$3"; fi ;;
   current) printf '%s\\n' "\${AGENT_ID_SESSION_ID-unset}" ;;
   *) exit 2 ;;
 esac
@@ -79,6 +105,12 @@ afterEach(() => {
   process.env.PATH = savedPath;
   if (savedRexBlock === undefined) delete process.env.REX_BLOCK;
   else process.env.REX_BLOCK = savedRexBlock;
+  if (savedHttpMode === undefined) delete process.env.AGENT_ID_TEST_HTTP;
+  else process.env.AGENT_ID_TEST_HTTP = savedHttpMode;
+  if (savedNoProbe === undefined) delete process.env.AGENT_ID_TEST_NO_PROBE;
+  else process.env.AGENT_ID_TEST_NO_PROBE = savedNoProbe;
+  if (savedRegisterFail === undefined) delete process.env.AGENT_ID_TEST_REGISTER_FAIL;
+  else process.env.AGENT_ID_TEST_REGISTER_FAIL = savedRegisterFail;
   delete process.env.AGENT_ID_TEST_LOG;
   delete process.env.AGENT_ID_TEST_REGISTRY;
   rmSync(root, { recursive: true, force: true });
@@ -86,10 +118,22 @@ afterEach(() => {
 
 function calls(): string[] {
   try {
-    return readFileSync(path.join(root, "calls.log"), "utf8").trim().split("\n");
+    return readFileSync(path.join(root, "calls.log"), "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line !== "presence probe --json");
   } catch {
     return [];
   }
+}
+
+async function waitForCall(predicate: (line: string) => boolean): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const found = calls().find(predicate);
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for agent-id call; got: ${calls().join(" | ")}`);
 }
 
 function states(): string[] {
@@ -306,6 +350,76 @@ describe("Pi lifecycle", () => {
       ["register --session-id one --json", "register --session-id two --json"],
     );
     assert.deepEqual(states(), ["idle", "stopped", "idle", "idle"]);
+  });
+
+  test("publishes, reloads, and closes HTTP presence leases for Pi session files", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = piContext("http-pi");
+    await h.emit("session_start", { reason: "startup" }, context);
+    const firstOpen = await waitForCall((line) => line.startsWith("presence open "));
+    assert.ok(firstOpen.includes("--session-file /tmp/sessions/http-pi.jsonl"));
+    await h.emit("agent_start", {}, context);
+    const update = await waitForCall((line) => line.startsWith("presence update "));
+    assert.ok(update.includes("--sequence 1"));
+    assert.ok(update.includes("--activity working"));
+    await h.emit("session_shutdown", { reason: "reload" }, context);
+    assert.ok(calls().at(-1)?.startsWith("presence close "));
+    await h.emit("session_start", { reason: "reload" }, context);
+    const opens = await waitForCall((line) => line.startsWith("presence open ") && calls().filter((call) => call.startsWith("presence open ")).length === 2);
+    assert.ok(opens.includes("--session-file /tmp/sessions/http-pi.jsonl"));
+    await h.emit("session_shutdown", { reason: "quit" }, context);
+    assert.equal(calls().filter((line) => line.startsWith("presence close ")).length, 2);
+  });
+
+  test("annotates remote summaries separately from live presence", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = piContext("http-summary");
+    await h.emit("session_start", { reason: "startup" }, context);
+    await waitForCall((line) => line.startsWith("presence open "));
+    await h.emit("agent_end", agentEnd(1), context);
+    const annotation = await waitForCall((line) => line.startsWith("annotate --session-file "));
+    assert.ok(annotation.includes("--summary Wiring host adapters"));
+    assert.ok(calls().filter((line) => line.startsWith("presence ")).every((line) => !line.includes("--summary")));
+    await h.emit("session_shutdown", { reason: "quit" }, context);
+  });
+
+  test("does not publish HTTP presence before an absolute session file exists", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    const h = harness();
+    const context = piContext("http-no-file", [], {
+      sessionManager: {
+        getSessionId: () => "http-no-file",
+        getSessionFile: () => undefined,
+        getBranch: () => [],
+      },
+    });
+    await h.emit("session_start", { reason: "startup" }, context);
+    assert.equal(calls().some((line) => line.startsWith("register ")), false);
+    assert.equal(calls().some((line) => line.startsWith("presence ")), false);
+  });
+
+  test("does not fall back locally after HTTP is selected and registration fails", async () => {
+    process.env.AGENT_ID_TEST_HTTP = "1";
+    process.env.AGENT_ID_TEST_REGISTER_FAIL = "1";
+    const h = harness();
+    await h.emit("session_start", { reason: "startup" }, piContext("remote-failure"));
+    assert.ok(calls().includes(
+      "register --session-file /tmp/sessions/remote-failure.jsonl --harness-id remote-failure --json",
+    ));
+    assert.equal(calls().some((line) => line.startsWith("lookup --session-id")), false);
+    assert.equal(calls().some((line) => line.startsWith("register --session-id")), false);
+    assert.equal(calls().some((line) => line.startsWith("presence open ")), false);
+  });
+
+  test("falls back to local identity lifecycle when an older CLI lacks probe", async () => {
+    process.env.AGENT_ID_TEST_NO_PROBE = "1";
+    const h = harness();
+    await h.emit("session_start", { reason: "startup" }, piContext("old-cli"));
+    assert.ok(calls().includes("register --session-id old-cli --json"));
+    assert.equal(calls().some((line) => line.startsWith("presence open ")), false);
+    assert.deepEqual(states(), ["idle"]);
   });
 
   test("keeps runtime state per extension instance", async () => {
