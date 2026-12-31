@@ -243,16 +243,7 @@ async function annotateIdentity(
 async function ensureIdentity(
   sessionId: string,
   deadline: number,
-  remote?: { sessionFile: string },
 ): Promise<IdentityResult> {
-  if (remote) {
-    const output = await runAgentId(
-      ["register", "--session-file", remote.sessionFile, "--harness-id", sessionId, "--json"],
-      deadline,
-      { env: remoteEnvironment(sessionId, remote.sessionFile) },
-    );
-    return { output, assignment: parseAssignment(output, sessionId), registered: true };
-  }
   try {
     return await lookupIdentity(sessionId, deadline);
   } catch (lookupError) {
@@ -294,7 +285,9 @@ function classifyPresenceError(error: unknown): Error {
   if (apiError === "stale_lease") return new PresenceSupersededError();
   if (apiError === "expired_lease") return new PresenceExpiredError();
   if (apiError === "unavailable" || apiError === "internal") {
-    return new PresenceTransientError(0, detail);
+    const seconds = Number(/\[retry_after_seconds=(\d+)\]/.exec(detail)?.[1] ?? 0);
+    const delay = Math.min(seconds * 1000, 2_147_483_647);
+    return new PresenceTransientError(delay, detail);
   }
   if (detail.includes("HTTP registry request failed") || /timed out|aborted/i.test(detail)) {
     return new PresenceTransientError(0, detail);
@@ -310,7 +303,9 @@ function cliJson<T>(output: string): T {
   }
 }
 
-function createCliPresenceTransport(): PresenceTransport {
+function createCliPresenceTransport(
+  register: (snapshot: PresenceSnapshot, signal: AbortSignal) => Promise<void>,
+): PresenceTransport {
   type OpenPlan = { generation: number; snapshot: PresenceSnapshot };
   const plans = new Map<string, OpenPlan>();
   const generations = new Map<string, { generation: number; sessionFile: string }>();
@@ -361,6 +356,8 @@ function createCliPresenceTransport(): PresenceTransport {
       const key = planKey(request.activationId, request.attemptId);
       let plan = plans.get(key);
       if (!plan) {
+        await register(snapshot, request.signal);
+        if (request.signal.aborted) throw new Error("presence registration aborted");
         const previous = generations.get(request.activationId);
         if (previous && previous.sessionFile !== snapshot.sessionFile) {
           throw new PresenceSupersededError();
@@ -673,6 +670,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
   let presenceController: ReturnType<typeof createPresenceController> | undefined;
   const remoteAssignments = new Map<string, { sessionId: string; assignment: Assignment }>();
   let lifecycleEpoch = 0;
+  let remoteContext: { sessionId: string; sessionFile: string; context: SessionContext; host: HostAdapter } | undefined;
 
   async function isHttpBackend(deadline: number): Promise<boolean> {
     if (backendMode) return backendMode === "http";
@@ -690,27 +688,32 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     return backendProbe;
   }
 
-  async function identityFor(
-    active: HostAdapter,
-    context: SessionContext,
-    sessionId: string,
-    deadline: number,
-  ): Promise<{ identity: IdentityResult; sessionFile?: string; http: boolean }> {
-    const http = await isHttpBackend(deadline);
-    if (!http) return { identity: await ensureIdentity(sessionId, deadline), http: false };
-    const sessionFile = active.sessionFile(context);
-    if (!sessionFile) throw new Error("HTTP presence requires an absolute host session file");
-    const cached = remoteAssignments.get(sessionFile);
-    if (cached?.sessionId === sessionId) {
-      return {
-        identity: { output: "", assignment: cached.assignment, registered: false },
-        sessionFile,
-        http: true,
-      };
+  function showRemoteIdentity(snapshot: PresenceSnapshot, assignment: Assignment): void {
+    if (!remoteContext || remoteContext.sessionId !== snapshot.sessionId ||
+        remoteContext.sessionFile !== snapshot.sessionFile) return;
+    remoteContext.host.showIdentity(remoteContext.context, assignment.slug);
+    displayedSessionId = snapshot.sessionId;
+  }
+
+  // Register inside the bounded publisher operation so an idle session can
+  // retry initial registration after an outage without another host event.
+  async function registerRemote(snapshot: PresenceSnapshot, signal: AbortSignal): Promise<void> {
+    const { sessionId, sessionFile } = snapshot;
+    if (remoteAssignments.get(sessionFile)?.sessionId === sessionId) return;
+    try {
+      const epoch = lifecycleEpoch;
+      const output = await runAgentId(
+        ["register", "--session-file", sessionFile, "--harness-id", sessionId, "--json"],
+        performance.now() + HOST_BUDGET_MS,
+        { env: remoteEnvironment(sessionId, sessionFile), signal },
+      );
+      if (signal.aborted || epoch !== lifecycleEpoch) return;
+      const assignment = parseAssignment(output, sessionId);
+      remoteAssignments.set(sessionFile, { sessionId, assignment });
+      showRemoteIdentity(snapshot, assignment);
+    } catch (error) {
+      throw classifyPresenceError(error);
     }
-    const identity = await ensureIdentity(sessionId, deadline, { sessionFile });
-    remoteAssignments.set(sessionFile, { sessionId, assignment: identity.assignment });
-    return { identity, sessionFile, http: true };
   }
 
   // Serialize lifecycle writes so an earlier blocked transition cannot
@@ -722,14 +725,15 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     context: SessionContext,
     value: ActivityStateValue,
     activating = false,
-    previousPresenceClose: Promise<void> = Promise.resolve(),
   ) {
     const sessionId = context.sessionManager.getSessionId();
     if (!sessionId) return activity;
     const epoch = lifecycleEpoch;
     const deadline = performance.now() + HOST_BUDGET_MS;
+    const sessionFile = active.sessionFile(context);
+    const cwd = context.cwd;
     const update = {
-      cwd: context.cwd,
+      cwd,
       extensions: {
         ...sessionFileExtension(context, value, active.kind),
         ...rexExtension(),
@@ -740,32 +744,25 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       displayedSessionId = undefined;
     }
     activity = activity.then(async () => {
-      const { identity, sessionFile, http } = await identityFor(active, context, sessionId, deadline);
-      if (http) {
+      if (await isHttpBackend(deadline)) {
         if (value === "stopped") {
           await presenceController?.shutdown();
           return;
         }
         if (epoch !== lifecycleEpoch || currentSessionId !== sessionId || !sessionFile) return;
-        active.showIdentity(context, identity.assignment.slug);
-        displayedSessionId = sessionId;
-        if (activating) await previousPresenceClose;
-        if (epoch !== lifecycleEpoch || currentSessionId !== sessionId) return;
         presenceController ??= createPresenceController({
-          transport: createCliPresenceTransport(),
+          transport: createCliPresenceTransport(registerRemote),
           operationTimeoutMs: 3_000,
         });
-        const snapshot: PresenceSnapshot = {
-          sessionId,
-          sessionFile,
-          activity: value,
-          locator: { cwd: context.cwd },
-        };
+        remoteContext = { sessionId, sessionFile, context, host: active };
+        const snapshot: PresenceSnapshot = { sessionId, sessionFile, activity: value, locator: { cwd } };
+        const cached = remoteAssignments.get(sessionFile);
+        if (cached?.sessionId === sessionId) showRemoteIdentity(snapshot, cached.assignment);
         if (activating) presenceController.activate(snapshot);
         else presenceController.report(snapshot);
         return;
       }
-      const { assignment } = identity;
+      const { assignment } = await ensureIdentity(sessionId, deadline);
       if (value !== "stopped" && (epoch !== lifecycleEpoch || currentSessionId !== sessionId)) return;
       if (value !== "stopped" && currentSessionId === sessionId) {
         active.showIdentity(context, assignment.slug);
@@ -826,7 +823,6 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
 
   function abortSummarySession(context: SessionContext): void {
     const sessionId = context.sessionManager.getSessionId();
-    if (sessionId && sessionId === currentSessionId) void presenceController?.switchTo();
     if (!sessionId) return;
     const session = summarySessions.get(sessionId);
     if (!session) return;
@@ -836,11 +832,12 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
 
   function activateSession(context: SessionContext): Promise<void> {
     const active = adapter(context);
-    const previousPresenceClose = presenceController?.switchTo() ?? Promise.resolve();
+    void presenceController?.switchTo();
+    remoteContext = undefined;
     lifecycleEpoch += 1;
     currentSessionId = context.sessionManager.getSessionId();
     restoreSummarySession(context);
-    return updateActivityState(active, context, "idle", true, previousPresenceClose);
+    return updateActivityState(active, context, "idle", true);
   }
 
   async function maintainAutoSummary(
@@ -879,7 +876,11 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
       if (context.sessionManager.getSessionId() !== sessionId) return;
 
       const deadline = performance.now() + HOST_BUDGET_MS;
-      const { http, sessionFile } = await identityFor(adapter(context), context, sessionId, deadline);
+      const sessionFile = adapter(context).sessionFile(context);
+      const http = await isHttpBackend(deadline);
+      if (session.epoch !== epoch || controller.signal.aborted) return;
+      if (http && (!sessionFile || remoteAssignments.get(sessionFile)?.sessionId !== sessionId)) return;
+      if (!http) await ensureIdentity(sessionId, deadline);
       if (session.epoch !== epoch || controller.signal.aborted) return;
       await annotateIdentity(sessionId, { summary }, deadline, http && sessionFile ? { sessionFile } : undefined);
       if (session.epoch !== epoch || controller.signal.aborted || currentSessionId !== sessionId) return;
@@ -915,6 +916,7 @@ export default function agentIdExtension(pi: ExtensionAPI): void {
     const endsSession = active.endsSession(event);
     const previousActivity = activity;
     const closePresence = presenceController?.shutdown() ?? Promise.resolve();
+    remoteContext = undefined;
     lifecycleEpoch += 1;
     currentSessionId = undefined;
     for (const session of summarySessions.values()) session.abort.abort();

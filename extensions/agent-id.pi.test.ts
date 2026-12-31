@@ -359,6 +359,8 @@ describe("Pi lifecycle", () => {
     await h.emit("session_start", { reason: "startup" }, context);
     const firstOpen = await waitForCall((line) => line.startsWith("presence open "));
     assert.ok(firstOpen.includes("--session-file /tmp/sessions/http-pi.jsonl"));
+    // A canceled fork emits only the pre-event and must keep the lease.
+    await h.emit("session_before_fork", {}, context);
     await h.emit("agent_start", {}, context);
     const update = await waitForCall((line) => line.startsWith("presence update "));
     assert.ok(update.includes("--sequence 1"));
@@ -405,6 +407,7 @@ describe("Pi lifecycle", () => {
     process.env.AGENT_ID_TEST_REGISTER_FAIL = "1";
     const h = harness();
     await h.emit("session_start", { reason: "startup" }, piContext("remote-failure"));
+    await waitForCall((line) => line.startsWith("register --session-file "));
     assert.ok(calls().includes(
       "register --session-file /tmp/sessions/remote-failure.jsonl --harness-id remote-failure --json",
     ));

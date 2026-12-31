@@ -344,6 +344,8 @@ describe("OMP lifecycle", () => {
     expect(open).toContain("--session-file /tmp/sessions/http-omp.jsonl");
     expect(open).toContain("--activity idle");
     expect(open).toContain("--cwd /tmp/work");
+    // A canceled navigation emits only the pre-event and must keep the lease.
+    await h.emit("session_before_tree", {}, context);
     await h.emit("agent_start", {}, context);
     const update = await waitForCall((line) => line.startsWith("presence update "));
     expect(update).toContain("--activity working");
@@ -401,6 +403,7 @@ describe("OMP lifecycle", () => {
     process.env.AGENT_ID_TEST_REGISTER_FAIL = "1";
     const h = harness();
     await h.emit("session_start", {}, ompContext("remote-failure"));
+    await waitForCall((line) => line.startsWith("register --session-file "));
     expect(calls()).toContain(
       "register --session-file /tmp/sessions/remote-failure.jsonl --harness-id remote-failure --json",
     );
