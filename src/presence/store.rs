@@ -298,11 +298,11 @@ impl PresenceStore {
             if assignment_by_address(tx, &request.address)?.is_none() {
                 return Err(StoreError::NotFound.into());
             }
-            if let Some((lease_id, generation, activation_id, _original_expiry)) = tx.query_row(
-                "SELECT lease_id, generation, activation_id, expires_at FROM presence_attempts
+            if let Some((lease_id, generation, activation_id)) = tx.query_row(
+                "SELECT lease_id, generation, activation_id FROM presence_attempts
                  WHERE machine=?1 AND session_file=?2 AND attempt_id=?3",
                 params![request.address.machine, request.address.session_file, request.client_attempt_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?)),
             ).optional()? {
                 let current: Option<(String, String, String, Option<String>)> = tx.query_row(
                     "SELECT lease_id, activation_id, expires_at, closed_at FROM presence_generations WHERE machine=?1 AND session_file=?2 AND generation=?3",
@@ -334,9 +334,9 @@ impl PresenceStore {
                 params![request.address.machine, request.address.session_file, generation, lease_id, request.activation_id, stamp(expires_at), activity, stamp(now), location],
             )?;
             tx.execute(
-                "INSERT INTO presence_attempts(machine, session_file, attempt_id, lease_id, generation, activation_id, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![request.address.machine, request.address.session_file, request.client_attempt_id, lease_id, generation, request.activation_id, stamp(expires_at)],
+                "INSERT INTO presence_attempts(machine, session_file, attempt_id, lease_id, generation, activation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![request.address.machine, request.address.session_file, request.client_attempt_id, lease_id, generation, request.activation_id],
             )?;
             Ok(OpenPresenceResponse { lease_id, activation_id: request.activation_id.clone(), generation, expires_at })
         }).map_err(StoreError::from)
@@ -407,7 +407,13 @@ impl PresenceStore {
             let rows = stmt.query_map([request.realm.as_deref()], |row| Ok(Address { machine: row.get(0)?, session_file: row.get(1)? }))?;
             let mut agents = Vec::new();
             if request.limit == Some(0) { return Ok(DiscoverResponse { agents: Vec::new() }); }
-            let cutoff = request.recent_hours.map(|hours| now - TimeDelta::hours(hours));
+            let cutoff = request
+                .recent_hours
+                .map(|hours| {
+                    let delta = TimeDelta::try_hours(hours).ok_or(StoreError::InvalidRequest)?;
+                    now.checked_sub_signed(delta).ok_or(StoreError::InvalidRequest)
+                })
+                .transpose()?;
             for address in rows {
                 let address = address?;
                 let assignment = assignment_by_address(tx, &address)?.expect("selected assignment exists");
@@ -477,7 +483,7 @@ impl PresenceStore {
                 REFERENCES presence_assignments(machine, session_file) ON DELETE CASCADE);
             CREATE TABLE presence_attempts(
                 machine TEXT NOT NULL, session_file TEXT NOT NULL, attempt_id TEXT NOT NULL, lease_id TEXT NOT NULL,
-                generation INTEGER NOT NULL, activation_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+                generation INTEGER NOT NULL, activation_id TEXT NOT NULL,
                 PRIMARY KEY(machine, session_file, attempt_id));
             CREATE INDEX presence_assignments_updated ON presence_assignments(updated_at DESC, machine, session_file);
             CREATE INDEX presence_attempts_lease ON presence_attempts(lease_id, generation);")?;
@@ -493,6 +499,7 @@ impl PresenceStore {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        schema_ready(&tx)?;
         let value = operation(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -506,10 +513,26 @@ impl PresenceStore {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        schema_ready(&tx)?;
         let value = operation(&tx)?;
         tx.commit()?;
         Ok(value)
     }
+}
+
+fn schema_ready(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    let app_id: i32 = tx.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    let user_version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let version: Option<i64> = tx
+        .query_row("SELECT version FROM presence_schema_version", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    anyhow::ensure!(
+        app_id == APPLICATION_ID && user_version == 0 && version == Some(SCHEMA_VERSION),
+        "incompatible Agent ID presence database"
+    );
+    Ok(())
 }
 
 struct LeaseRow {

@@ -446,7 +446,7 @@ pub(crate) fn run(command: Commands, config: &config::Resolved) -> Result<()> {
                 include_offline: args.all,
                 recent_hours: args.recent,
                 realm: args.realm,
-                limit: Some(args.limit),
+                limit: (args.limit != 0).then_some(args.limit),
             };
             let result: p::DiscoverResponse =
                 remote.send(reqwest::Method::POST, "discover", &body)?;
