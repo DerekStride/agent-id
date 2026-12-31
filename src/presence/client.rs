@@ -334,6 +334,12 @@ pub(crate) fn run(command: Commands, config: &config::Resolved) -> Result<()> {
         config.backend == cli::Backend::Http,
         "HTTP backend required"
     );
+    if let Commands::Prime(args) = command {
+        return crate::prime::execute(&args);
+    }
+    if matches!(command, Commands::Prune(_)) {
+        bail!("prune is not supported by the HTTP backend");
+    }
     let remote = Remote::new(config)?;
     match command {
         Commands::Register(args) => {
@@ -446,9 +452,7 @@ pub(crate) fn run(command: Commands, config: &config::Resolved) -> Result<()> {
                 remote.send(reqwest::Method::POST, "discover", &body)?;
             output_discover(&result, args.json)
         }
-        Commands::Prune(_) => bail!("prune is not supported by the HTTP backend"),
-        Commands::Prime(args) => crate::prime::execute(&args),
-        Commands::Presence(_) => unreachable!(),
+        Commands::Prune(_) | Commands::Prime(_) | Commands::Presence(_) => unreachable!(),
     }
 }
 fn urlencoding(s: &str) -> String {

@@ -4,7 +4,7 @@ This document is the wire contract for multi-machine Agent ID presence. The API 
 
 ## Address and durable identity
 
-A canonical address is `{ "machine": "<configured stable machine name>", "session_file": "<exact absolute harness session-file string>" }`. Machine names are configured by the service; they are not DNS names, hostnames inferred from a connection, or client-selected fleet keys. `session_file` must be absolute at registration and is otherwise opaque: the server stores and compares the exact string without resolving symlinks, canonicalizing, or normalizing it. The optional `harness_id` is the actual harness session ID for compatibility, never an address component. Bare harness session IDs are not globally unique and are not selectors.
+A canonical address is `{ "machine": "<configured stable machine name>", "session_file": "<exact absolute harness session-file string>" }`. Machine names are configured by the service; each is a lowercase ASCII label of 1–63 characters using letters, digits, and interior hyphens. It is not a DNS address, a hostname inferred from a connection, or a client-selected fleet key. `session_file` must be absolute at registration and is otherwise opaque: the server stores and compares the exact string without resolving symlinks, canonicalizing, or normalizing it. The optional `harness_id` is the actual harness session ID for compatibility, never an address component. Bare harness session IDs are not globally unique and are not selectors.
 
 Two machines may register the same path and receive distinct durable identities:
 
@@ -23,7 +23,7 @@ A server deployment explicitly configures stable machine names and credentials. 
 
 ## Routes
 
-Success bodies are JSON except successful `DELETE /presence`, which returns `204 No Content`; all errors use the JSON error shape below. Unknown routes return `404`; unsupported API versions or operations return `501 unsupported`. The server may include an HTTP `Retry-After` header for transient failures.
+Success bodies are JSON except successful `DELETE /presence`, which returns `204 No Content`; all errors use the JSON error shape below. Unknown routes and versions return `404`; unsupported methods on v1 routes return `501 unsupported`. The server may include an HTTP `Retry-After` header for transient failures.
 
 | Method and path | Purpose | Auth |
 |---|---|---|
@@ -53,13 +53,13 @@ Assignment response:
 {"address":{"machine":"laptop-a","session_file":"/home/alice/.pi/sessions/abc.json"},"name":"calm-fox","slug":"calm-fox","realm":"earth","harness_id":"01a2c7d2-8b53-734b-8daa-450be5862bf9","created_at":"2026-12-31T01:00:00Z","updated_at":"2026-12-31T01:00:00Z","summary":null}
 ```
 
-Lookup response is `{"assignment": <assignment>, "presence": <presence-or-null>}`. Offline assignments remain resolvable; they have `presence: null` or `liveness: "offline"` as appropriate to the endpoint representation. Discovery uses `POST` so filters have a stable JSON shape:
+Lookup response is `{"assignment": <assignment>, "presence": <presence-or-null>}`. Offline assignments remain resolvable; their lookup response has `presence: null`. Discovery uses `POST` so filters have a stable JSON shape:
 
 ```json
 {"include_offline":false,"recent_hours":24,"realm":"earth","limit":20}
 ```
 
-Response is `{"agents":[{"assignment":...,"liveness":"live","last_seen_at":"...","activity":"idle","activity_updated_at":"...","location":{"cwd":"/home/alice/project","verified_locator":"mux-session-opaque"}}]}`. By default only live agents are returned. `include_offline: true` adds offline durable assignments with last-seen data where known; offline records have `activity: null` (do not mistake their last activity for current activity). When `recent_hours` is present, retain assignments whose durable `updated_at` is within that many hours. Results order by durable assignment `updated_at` descending, then canonical address (machine, session_file) ascending as a deterministic tie-breaker. Lease renewals do not update durable `updated_at`, and therefore do not reorder discovery. A limit is applied after filtering and ordering.
+Response is `{"agents":[{"assignment":...,"liveness":"live","last_seen_at":"...","activity":"idle","activity_updated_at":"...","location":{"cwd":"/home/alice/project","verified_locator":"mux-session-opaque"}}]}`. By default only live agents are returned. `include_offline: true` adds offline durable assignments with last-seen data where known; offline records omit `activity` and `location`. When `recent_hours` is present, retain assignments whose durable `updated_at` is within that many hours. Results order by durable assignment `updated_at` descending, then canonical address (machine, session_file) ascending as a deterministic tie-breaker. Lease renewals do not update durable `updated_at`, and therefore do not reorder discovery. A limit is applied after filtering and ordering.
 
 ## Presence leases and race safety
 

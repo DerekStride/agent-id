@@ -135,7 +135,7 @@ impl Registry {
             Backend::Sqlite => Ok(Self {
                 backend: std::sync::Arc::new(storage::Sqlite(root.join("registry.sqlite3"))),
             }),
-            Backend::Http => bail!("HTTP backend not implemented"),
+            Backend::Http => bail!("HTTP operations require the presence client"),
         }
     }
     pub fn register(

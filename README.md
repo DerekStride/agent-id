@@ -85,11 +85,17 @@ backend = "sqlite"
 path = "/absolute/path/agent-tools.sqlite3"
 ```
 
-Flags (`--backend`, `--sqlite-path`) override the corresponding environment variables (`AGENT_ID_BACKEND`, `AGENT_ID_SQLITE_PATH`), then the config file, then defaults. Relative filenames in TOML resolve from the config directory. Flags and environment variables use the current working directory. A path alone keeps the default filesystem backend. HTTP is reserved and returns an error.
+Flags (`--backend`, `--sqlite-path`) override the corresponding environment variables (`AGENT_ID_BACKEND`, `AGENT_ID_SQLITE_PATH`), then the config file, then defaults. Relative filenames in TOML resolve from the config directory. Flags and environment variables use the current working directory. A SQLite path alone keeps the default filesystem backend.
 
 Without an explicit path, SQLite uses `registry.sqlite3` under `$AGENT_ID_HOME` (by default `$XDG_DATA_HOME/agent-id` or `~/.local/share/agent-id`). To share a database with SQ, Agent Mail or Agent Question, set the same filename in each tool. Each manages its own records. Empty or relative XDG base directories are ignored. Use a local disk on one machine. Directory symlinks are supported, but the database filename itself must not be a symlink. WAL supports concurrent processes with one writer at a time.
 
 Switching stores leaves their data in place. The machine realm is shared, but the same session can receive different names in separate stores. Agent ID refuses foreign and older experimental databases. Choose a new file or deliberately transfer records using compatible tooling. There is no automatic migration.
+
+### Discover sessions across machines
+
+Point Pi or OMP on each machine at one Agent ID HTTP registry. `agent-id discover` then shows live sessions across those machines, even when you run it inside Rex or Herdr. `--all` includes offline sessions. Human-readable names still work for lookup, and JSON includes the machine name and exact session-file address.
+
+See [Deploy Agent ID presence](docs/presence-deployment.md) to install the server, configure clients, and protect remote traffic. Tailscale is optional.
 
 ## Origin and companion project
 

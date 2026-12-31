@@ -160,9 +160,17 @@ Lifecycle signals are `working`, `idle`, `waiting`, `blocked`, and `stopped`; `u
 
 The registry root is `$AGENT_ID_HOME` when set, otherwise `$XDG_DATA_HOME/agent-id`, or `$HOME/.local/share/agent-id` when `XDG_DATA_HOME` is unset.
 
-The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment. HTTP fails before realm creation or registry access with `HTTP backend not implemented`.
+The global `--backend filesystem|sqlite|http` flag overrides `AGENT_ID_BACKEND`, then `backend` in `$XDG_CONFIG_HOME/agent-id/config.toml` (fallback `~/.config/agent-id/config.toml`), then `filesystem`. The exact filename comes from `--sqlite-path`, `AGENT_ID_SQLITE_PATH`, `sqlite.path` or the private default, in that order. Only the TOML value resolves relative to the config file. The extensions inherit the environment.
 
 Empty or relative XDG base directories are ignored. Fallbacks use an absolute `HOME`. The private SQLite default is `registry.sqlite3` under the registry root.
+
+### HTTP registry and presence
+
+See [the v1 wire contract](docs/presence-v1.md) and [the deployment runbook](docs/presence-deployment.md). HTTP uses `[http].url`, `machine`, and `credential_file` or their respective `AGENT_ID_HTTP_URL`, `AGENT_ID_MACHINE`, and `AGENT_ID_HTTP_CREDENTIAL_FILE` overrides. Relative credential file paths in TOML resolve from the config directory. The backend never falls back to local data. The standalone `agent-id-server` listens only on loopback; for remote access use a protected transport to the same service. Machine names are stable configured keys, not network addresses.
+
+HTTP registration takes `--session-file PATH` and optionally `--harness-id ID`. HTTP lookup accepts an alias or `--machine NAME --session-file PATH`; bare session IDs are not fleet selectors. `current` uses the configured machine and `AGENT_ID_SESSION_FILE`. HTTP annotation supports summaries only; remote `prune` is unsupported. HTTP `discover` never uses caller-side runtime filtering. It lists live leases by default or also includes offline durable assignments with `--all`. `presence probe`, `generation`, `open`, `update`, and `close` are companion extension commands; use the versioned contract for their fencing and failure semantics.
+
+The presence database is a separate server-local SQLite store, not the local `agent_id_assignments` database. Assignment aliases are durable and exact addresses contain opaque paths. Lease heartbeats change neither assignment ordering nor summary timestamps. Lease updates carry the activation ID, generation and increasing snapshot sequence. Stale and expired leases are distinct; a superseded activation must not reopen on an ordinary state report.
 
 ### Shared SQLite file protocol v1
 

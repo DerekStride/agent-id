@@ -29,6 +29,12 @@ Call `agent-id current --json` to inspect the complete current assignment. The c
 
 The top-level state is materialized from live Herdr or Rex runtime state first, then the newest OMP/Pi extension lifecycle signal, and otherwise `unknown`. Herdr and Rex runtime subprocess waits share a two-second deadline; failures fall back to registry results with a warning on stderr. In Rex, discover adds a separate `rex` projection with live pane identity and raw program statuses; `working`, `idle`, and `blocked` map to top-level state, while statuses such as `done` and `error` remain raw and normalize to `unknown`. Lifecycle hooks publish `working`, `idle`, and `stopped` automatically. Use `agent-id annotate` to publish `waiting` or `blocked`, or to set or clear a summary or namespaced extension value when an explicit update is needed. Automatic summaries use completed agent turns; explicit updates remain authoritative.
 
+## HTTP registry presence
+
+The preceding local registry rules apply to the filesystem and SQLite backends. With the HTTP backend, `agent-id discover --json` is fleet-wide, even from Rex or Herdr. Default discovery shows sessions with live leases; `--all` includes offline assignments. An idle agent is live, and an expired lease does not mean the agent stopped cleanly. Use the returned `address.machine` and `address.session_file` for machine addressing. A name or slug is a lookup alias, not a routing address.
+
+Use `agent-id lookup ALIAS --json` or `agent-id lookup --machine NAME --session-file PATH --json`. `agent-id current --json` uses the local configured machine and `AGENT_ID_SESSION_FILE`. The extension registers the session and maintains its lease. HTTP annotation supports summaries only; remote pruning is not supported. Registry errors are not empty results, and a live remote identity does not imply AgentMail can deliver to it.
+
 ## Neighbor selection
 
 When a request needs another agent, use `agent-id discover` to choose an appropriate neighbor before initiating agent-to-agent communication. Prefer an agent whose current work is related to the request; use summaries and Herdr context as evidence, not proof. Do not contact arbitrary agents for independent reviews or unrelated requests merely because they are idle or discoverable. If no suitable neighbor is apparent, do not broadcast; ask the user or report that no suitable neighbor was found. An explicit recipient chosen by the user takes precedence. This project helps identify recipients; the communication mechanism handles delivery.
